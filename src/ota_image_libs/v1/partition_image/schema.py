@@ -19,11 +19,13 @@ package, instead of the files of a rootfs. Specification: spec/partition_image.m
 
 from __future__ import annotations
 
+import base64
 import posixpath
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union
 
-from pydantic import Field, ValidationInfo, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from typing_extensions import Self
 
 from ota_image_libs import DIGEST_ALGORITHM
@@ -49,6 +51,7 @@ from ota_image_libs.v1.annotation_keys import (
     PARTITION_IMAGE_FIRMWARE_FORMAT,
     PARTITION_IMAGE_UNCOMPRESSED_DIGEST,
     PARTITION_IMAGE_UNCOMPRESSED_SIZE,
+    PARTITION_IMAGE_VENDOR_PACKAGE_BLOCK_DIGESTS,
     PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT,
     PARTITION_IMAGE_VERITY_HASH_OFFSET,
     PARTITION_IMAGE_VERITY_ROOT_HASH,
@@ -85,6 +88,8 @@ _HEX_DIGEST = re.compile(r"[0-9a-f]{32,128}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # What a version range compares: dotted decimal numbers, `2.4.0` or `2026.10.1`.
 _VERSION = re.compile(r"[0-9]+(\.[0-9]+)*")
+# A vendor package's block size, in its block digests: a decimal number of bytes.
+_BLOCK_SIZE = re.compile(r"[1-9][0-9]{0,18}")
 # The key `requires` names the root image's version by: no data image or firmware
 # takes it as its name.
 REQUIRES_ROOTFS = "rootfs"
@@ -207,34 +212,92 @@ class PartitionDeltaDescriptor(OCIDescriptor):
     annotations: Annotations = Field(...)
 
 
-class VendorPackageDescriptor(_StoredAsIs, OCIDescriptor):
-    """One opaque package the platform's own updater applies."""
+BLOCK_DIGEST_BYTES = 8
+"""A block's digest in a vendor package's block digests: the first bytes of its SHA-256."""
 
-    class Annotations(AliasEnabledModel):
-        format: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT, default=None)
 
-    MediaType = MediaType[PARTITION_IMAGE_VENDOR_PACKAGE]
+@dataclass(frozen=True)
+class BlockDigests:
+    """A vendor package's block digests: the bytes a delta of it would be made of, as
+    its format defines them, block by block. Written `<block size>:<base64 digests>`."""
 
-    annotations: Union[Annotations, None] = None
+    block_size: int
+    digests: bytes
+
+    @classmethod
+    def parse(cls, value: str) -> BlockDigests:
+        size, sep, encoded = value.partition(":")
+        if not sep or not _BLOCK_SIZE.fullmatch(size):
+            raise ValueError("block digests are <block size>:<base64 digests>")
+        try:
+            digests = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise ValueError("block digests are not base64") from None
+        if not digests or len(digests) % BLOCK_DIGEST_BYTES:
+            raise ValueError(f"block digests are not {BLOCK_DIGEST_BYTES} bytes each")
+        return cls(int(size), digests)
+
+    def __str__(self) -> str:
+        return f"{self.block_size}:{base64.b64encode(self.digests).decode()}"
+
+    @property
+    def blocks(self) -> int:
+        return len(self.digests) // BLOCK_DIGEST_BYTES
+
+    def changed(self, other: BlockDigests) -> Union[int, None]:
+        """How many of the blocks differ from `other`'s: None where the two do not
+        compare, being of another block size or number of blocks."""
+        if (self.block_size, self.blocks) != (other.block_size, other.blocks):
+            return None
+        n = BLOCK_DIGEST_BYTES
+        mine, theirs = self.digests, other.digests
+        return sum(mine[i : i + n] != theirs[i : i + n] for i in range(0, len(mine), n))
+
+
+class _VendorPackageAnnotations(AliasEnabledModel):
+    format: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT, default=None)
+    block_digests: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_BLOCK_DIGESTS, default=None)
+
+    @field_validator("block_digests")
+    @classmethod
+    def _block_digests(cls, value: Union[str, None]) -> Union[str, None]:
+        if value is not None:
+            BlockDigests.parse(value)
+        return value
+
+
+class _VendorPackage:
+    if TYPE_CHECKING:
+        annotations: Any
 
     @property
     def format(self) -> Union[str, None]:
         return self.annotations.format if self.annotations else None
 
+    @property
+    def block_digests(self) -> Union[BlockDigests, None]:
+        value = self.annotations.block_digests if self.annotations else None
+        return None if value is None else BlockDigests.parse(value)
 
-class VendorPackageZstdDescriptor(_StoredZstd, OCIDescriptor):
+
+class VendorPackageDescriptor(_VendorPackage, _StoredAsIs, OCIDescriptor):
+    """One opaque package the platform's own updater applies."""
+
+    class Annotations(_VendorPackageAnnotations): ...
+
+    MediaType = MediaType[PARTITION_IMAGE_VENDOR_PACKAGE]
+
+    annotations: Union[Annotations, None] = None
+
+
+class VendorPackageZstdDescriptor(_VendorPackage, _StoredZstd, OCIDescriptor):
     """The same, stored zstd-compressed: decoded while staging it for the platform."""
 
-    class Annotations(_UncompressedAnnotations):
-        format: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT, default=None)
+    class Annotations(_UncompressedAnnotations, _VendorPackageAnnotations): ...
 
     MediaType = MediaType[PARTITION_IMAGE_VENDOR_PACKAGE_ZSTD]
 
     annotations: Annotations = Field(...)
-
-    @property
-    def format(self) -> Union[str, None]:
-        return self.annotations.format
 
 
 class FirmwarePackageDescriptor(_StoredAsIs, OCIDescriptor):

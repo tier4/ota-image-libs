@@ -65,6 +65,9 @@ PARTITION_IMAGE_DELTA_SOURCE_SIZE = "vnd.tier4.ota.partition-image.delta.source-
 PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT = (
     "vnd.tier4.ota.partition-image.vendor-package.format"
 )
+PARTITION_IMAGE_VENDOR_PACKAGE_BLOCK_DIGESTS = (
+    "vnd.tier4.ota.partition-image.vendor-package.block-digests"
+)
 PARTITION_IMAGE_FIRMWARE_FORMAT = "vnd.tier4.ota.partition-image.firmware.format"
 
 #

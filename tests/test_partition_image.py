@@ -70,6 +70,7 @@ from ota_image_libs.v1.media_types import (
 from ota_image_libs.v1.partition_image.schema import (
     DELTA_ALGORITHM_BLOCK_DIFF,
     ActionPerformer,
+    BlockDigests,
     BootFilesDescriptor,
     DataImageBlobDescriptor,
     DataImageBlobZstdDescriptor,
@@ -1284,3 +1285,82 @@ class TestFirmwareCompressed:
         _cfg = _cfg.model_copy(update={"firmware": _e})
         # listed after the partitions and the data images, before nothing: the last blob
         assert _cfg.payload_descriptors[-1] is _d
+
+
+def block_digests(*blocks: bytes, block_size: int = 4) -> str:
+    """The block digests of `blocks`, as a producer writes them."""
+    digests = b"".join(sha256(b).digest()[:8] for b in blocks)
+    return str(BlockDigests(block_size, digests))
+
+
+class TestVendorPackageBlockDigests:
+    KEY = "vnd.tier4.ota.partition-image.vendor-package.block-digests"
+
+    def test_written_and_read(self):
+        value = block_digests(b"aaaa", b"bbbb", b"cc")
+        assert value.startswith("4:")
+        parsed = BlockDigests.parse(value)
+        assert (parsed.block_size, parsed.blocks) == (4, 3)
+        assert str(parsed) == value
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "4",
+            "AAAAAAAAAAA=",
+            "0:AAAAAAAAAAA=",
+            "04:AAAAAAAAAAA=",
+            "-4:AAAAAAAAAAA=",
+            "4:",
+            "4:AAAAAAA=",  # 5 bytes, not 8
+            "4:AAAA AAAAAAA=",
+            "4:AAAAAAAAAAA",
+        ],
+    )
+    def test_what_is_not_block_digests_is_refused(self, value, resource_dir):
+        with pytest.raises(ValueError, match="block digests"):
+            BlockDigests.parse(value)
+        with pytest.raises(ValidationError, match="block digests"):
+            VendorPackageDescriptor.add_contents_to_resource_dir(
+                b"pkg", resource_dir, annotations={self.KEY: value}
+            )
+
+    def test_the_blocks_that_changed(self):
+        base = BlockDigests.parse(block_digests(b"aaaa", b"bbbb", b"cc"))
+        target = BlockDigests.parse(block_digests(b"aaaa", b"BBBB", b"CC"))
+        assert target.changed(base) == 2
+        assert target.changed(target) == 0
+        # of another number of blocks, or another block size: they do not compare
+        fewer = BlockDigests.parse(block_digests(b"aaaa", b"bbbb"))
+        assert target.changed(fewer) is None
+        larger = BlockDigests.parse(
+            block_digests(b"aaaa", b"bbbb", b"cc", block_size=8)
+        )
+        assert target.changed(larger) is None
+
+    def test_on_a_vendor_package_stored_either_way(self, resource_dir):
+        value = block_digests(b"pkg")
+        plain = VendorPackageDescriptor.add_contents_to_resource_dir(
+            b"pkg", resource_dir, annotations={self.KEY: value}
+        )
+        package = tmp_file(resource_dir.parents[1], "package.bin", b"p" * 8192)
+        stored = VendorPackageZstdDescriptor.add_file_to_resource_dir(
+            package,
+            resource_dir,
+            annotations={
+                self.KEY: value,
+                PARTITION_IMAGE_UNCOMPRESSED_DIGEST: "sha256:"
+                + sha256(b"p" * 8192).hexdigest(),
+                PARTITION_IMAGE_UNCOMPRESSED_SIZE: 8192,
+            },
+        )
+        for desc in (plain, stored):
+            assert str(desc.block_digests) == value
+            # through a config's JSON, as a reader of an image gets it
+            parsed = type(desc).model_validate_json(desc.model_dump_json(by_alias=True))
+            assert str(parsed.block_digests) == value
+        bare = VendorPackageDescriptor.add_contents_to_resource_dir(
+            b"pkg", resource_dir
+        )
+        assert bare.block_digests is None

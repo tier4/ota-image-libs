@@ -127,6 +127,10 @@ Annotations on the blob descriptors of a [partition-based payload](partition_ima
 
   OPTIONAL, on a vendor package blob. The name of the package format the platform's updater expects.
 
+- **`vnd.tier4.ota.partition-image.vendor-package.block-digests`** *string*
+
+  OPTIONAL, on a vendor package blob. `<block size>:<digests>`: the bytes a delta of the package would be made of, as its format defines them, fingerprinted block by block (the first 8 bytes of each block's SHA-256, padded base64). For a service that makes deltas to estimate, from two images' configs alone, how much of a package changed; see [partition_image.md](partition_image.md).
+
 - **`vnd.tier4.ota.partition-image.firmware.format`** *string*
 
   REQUIRED on a firmware package blob. The name of the package format the platform's own firmware updater takes (e.g. a UEFI capsule format); an agent applies the formats its platform takes and refuses the rest.
