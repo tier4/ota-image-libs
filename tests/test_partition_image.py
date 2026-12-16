@@ -1316,31 +1316,71 @@ class TestVendorPackageBlockDigests:
             "4:AAAAAAA=",  # 5 bytes, not 8
             "4:AAAA AAAAAAA=",
             "4:AAAAAAAAAAA",
+            "67108865:AAAAAAAAAAA=",
         ],
     )
-    def test_what_is_not_block_digests_is_refused(self, value, resource_dir):
+    def test_what_is_not_block_digests_is_refused(self, value):
         with pytest.raises(ValueError, match="block digests"):
             BlockDigests.parse(value)
-        with pytest.raises(ValidationError, match="block digests"):
-            VendorPackageDescriptor.add_contents_to_resource_dir(
-                b"pkg", resource_dir, annotations={self.KEY: value}
-            )
 
-    def test_the_blocks_that_changed(self):
-        base = BlockDigests.parse(block_digests(b"aaaa", b"bbbb", b"cc"))
-        target = BlockDigests.parse(block_digests(b"aaaa", b"BBBB", b"CC"))
-        assert target.changed(base) == 2
-        assert target.changed(target) == 0
-        # of another number of blocks, or another block size: they do not compare
-        fewer = BlockDigests.parse(block_digests(b"aaaa", b"bbbb"))
-        assert target.changed(fewer) is None
+    @pytest.mark.parametrize("value", ["", "4:AAAAAAA=", "67108865:AAAAAAAAAAA="])
+    def test_a_reader_takes_another_form_for_none(self, value, resource_dir):
+        """An image is not refused for it: an agent has no use for the digests."""
+        for package in self.stored_either_way(resource_dir, value):
+            config = PartitionImageConfig(
+                architecture="aarch64",
+                image_version="1.0.0",
+                delivery=DeliveryMode.vendor_package,
+                partitions=[
+                    PartitionEntry(
+                        name="rootfs",
+                        action=PartitionAction.write,
+                        performed_by=ActionPerformer.package,
+                    ),
+                ],
+                package=package,
+                labels=PartitionImageConfig.Annotations.model_validate(
+                    {
+                        SYS_IMAGE_BASE_IMAGE: "x",
+                        OTA_IMAGE_BLOBS_COUNT: 1,
+                        OTA_IMAGE_BLOBS_SIZE: package.size,
+                    }
+                ),
+            )
+            read = PartitionImageConfig.model_validate_json(
+                config.model_dump_json(by_alias=True)
+            )
+            assert type(read.package) is type(package)
+            assert read.package.block_digests is None
+
+    def test_digests_of_known_blocks(self):
+        """The same value stands in the tests of what writes it: a producer that cut
+        or ordered the digests another way would be read as a changed package."""
+        value = "4194304:u5+N9hR00l7GTyVGLFwN3Q=="
+        assert block_digests(bytes(4 << 20), b"last block", block_size=4 << 20) == value
+        assert BlockDigests.parse(value).content_blocks == 1
+
+    def test_the_content_blocks_that_changed(self):
+        zeros = bytes(4)
+        base = BlockDigests.parse(block_digests(b"aaaa", b"bbbb", zeros, b"dddd"))
+        target = BlockDigests.parse(block_digests(b"aaaa", b"BBBB", b"cccc", zeros))
+        # a block of zeros is no content, whichever of the two it is in
+        assert (base.content_blocks, target.content_blocks) == (3, 3)
+        assert target.changed_content_blocks(base) == 2
+        assert base.changed_content_blocks(target) == 2
+        assert target.changed_content_blocks(target) == 0
+
+    def test_of_another_size_they_do_not_compare(self):
+        three = BlockDigests.parse(block_digests(b"aaaa", b"bbbb", b"cc"))
+        two = BlockDigests.parse(block_digests(b"aaaa", b"bbbb"))
         larger = BlockDigests.parse(
             block_digests(b"aaaa", b"bbbb", b"cc", block_size=8)
         )
-        assert target.changed(larger) is None
+        assert three.changed_content_blocks(two) is None
+        assert three.changed_content_blocks(larger) is None
 
-    def test_on_a_vendor_package_stored_either_way(self, resource_dir):
-        value = block_digests(b"pkg")
+    def stored_either_way(self, resource_dir, value):
+        """A vendor package stored as it is, and one stored compressed."""
         plain = VendorPackageDescriptor.add_contents_to_resource_dir(
             b"pkg", resource_dir, annotations={self.KEY: value}
         )
@@ -1355,7 +1395,11 @@ class TestVendorPackageBlockDigests:
                 PARTITION_IMAGE_UNCOMPRESSED_SIZE: 8192,
             },
         )
-        for desc in (plain, stored):
+        return plain, stored
+
+    def test_on_a_vendor_package_stored_either_way(self, resource_dir):
+        value = block_digests(b"pkg")
+        for desc in self.stored_either_way(resource_dir, value):
             assert str(desc.block_digests) == value
             # through a config's JSON, as a reader of an image gets it
             parsed = type(desc).model_validate_json(desc.model_dump_json(by_alias=True))

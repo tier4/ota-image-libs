@@ -22,10 +22,12 @@ from __future__ import annotations
 import base64
 import posixpath
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, ValidationInfo, model_validator
 from typing_extensions import Self
 
 from ota_image_libs import DIGEST_ALGORITHM
@@ -215,11 +217,18 @@ class PartitionDeltaDescriptor(OCIDescriptor):
 BLOCK_DIGEST_BYTES = 8
 """A block's digest in a vendor package's block digests: the first bytes of its SHA-256."""
 
+MAX_BLOCK_SIZE = 1 << 26
+"""The largest block a vendor package's block digests are of."""
+
 
 @dataclass(frozen=True)
 class BlockDigests:
     """A vendor package's block digests: the bytes a delta of it would be made of, as
-    its format defines them, block by block. Written `<block size>:<base64 digests>`."""
+    its format defines them, block by block. Written `<block size>:<base64 digests>`.
+
+    A producer holds what it writes to `parse`. A reader takes a value of another form
+    for none (the descriptors' `block_digests`): it is an estimate, never a reason to
+    refuse an image."""
 
     block_size: int
     digests: bytes
@@ -229,6 +238,8 @@ class BlockDigests:
         size, sep, encoded = value.partition(":")
         if not sep or not _BLOCK_SIZE.fullmatch(size):
             raise ValueError("block digests are <block size>:<base64 digests>")
+        if int(size) > MAX_BLOCK_SIZE:
+            raise ValueError(f"block digests of blocks larger than {MAX_BLOCK_SIZE} bytes")
         try:
             digests = base64.b64decode(encoded, validate=True)
         except ValueError:
@@ -244,26 +255,39 @@ class BlockDigests:
     def blocks(self) -> int:
         return len(self.digests) // BLOCK_DIGEST_BYTES
 
-    def changed(self, other: BlockDigests) -> Union[int, None]:
-        """How many of the blocks differ from `other`'s: None where the two do not
-        compare, being of another block size or number of blocks."""
-        if (self.block_size, self.blocks) != (other.block_size, other.blocks):
+    @property
+    def content_blocks(self) -> int:
+        """How many of the blocks are not all zeros: those take next to no room, in a
+        package stored compressed as in a delta."""
+        zeros = _zeros_digest(self.block_size)
+        return sum(digest != zeros for digest in self._each())
+
+    def changed_content_blocks(self, base: BlockDigests) -> Union[int, None]:
+        """How many of the content blocks `base` does not have in their place, which a
+        delta from `base` has to carry: None where the two do not compare, being of
+        another block size or number of blocks."""
+        if (self.block_size, self.blocks) != (base.block_size, base.blocks):
             return None
+        zeros = _zeros_digest(self.block_size)
+        return sum(
+            mine not in (zeros, theirs)
+            for mine, theirs in zip(self._each(), base._each(), strict=True)
+        )
+
+    def _each(self) -> Iterator[bytes]:
         n = BLOCK_DIGEST_BYTES
-        mine, theirs = self.digests, other.digests
-        return sum(mine[i : i + n] != theirs[i : i + n] for i in range(0, len(mine), n))
+        return (self.digests[i : i + n] for i in range(0, len(self.digests), n))
+
+
+def _zeros_digest(block_size: int) -> bytes:
+    """The digest of a block of zeros."""
+    return sha256(bytes(block_size)).digest()[:BLOCK_DIGEST_BYTES]
 
 
 class _VendorPackageAnnotations(AliasEnabledModel):
     format: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT, default=None)
+    # as it is: no reader refuses an image for its form (BlockDigests)
     block_digests: Union[str, None] = Field(alias=PARTITION_IMAGE_VENDOR_PACKAGE_BLOCK_DIGESTS, default=None)
-
-    @field_validator("block_digests")
-    @classmethod
-    def _block_digests(cls, value: Union[str, None]) -> Union[str, None]:
-        if value is not None:
-            BlockDigests.parse(value)
-        return value
 
 
 class _VendorPackage:
@@ -276,8 +300,14 @@ class _VendorPackage:
 
     @property
     def block_digests(self) -> Union[BlockDigests, None]:
+        """The package's block digests: None where it has none, or none of their form."""
         value = self.annotations.block_digests if self.annotations else None
-        return None if value is None else BlockDigests.parse(value)
+        if value is None:
+            return None
+        try:
+            return BlockDigests.parse(value)
+        except ValueError:
+            return None
 
 
 class VendorPackageDescriptor(_VendorPackage, _StoredAsIs, OCIDescriptor):
