@@ -305,10 +305,12 @@ def encode(
             if Path(target).stat().st_size == 0:
                 raise ValueError(f"{target} is empty")
             target = stack.enter_context(open(target, "rb"))
+        # The source is indexed before the target's first byte is asked for: a target
+        # streamed as it downloads is not kept waiting while the index is built.
+        src = _SourceBlocks(source)
         tgt = _ReadAhead(target)
         if tgt.reach(BLOCK_SIZE, 0) == 0:
             raise ValueError("the target is empty")
-        src = _SourceBlocks(source)
 
         ops: List[Op] = []
 

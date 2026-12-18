@@ -269,6 +269,28 @@ def test_a_stream_and_a_file_give_the_same_delta(tmp_path):
     assert from_file == from_stream
 
 
+def test_the_target_is_first_read_once_the_source_is_indexed(tmp_path, monkeypatch):
+    """A target streamed as it downloads is not left waiting while the source is
+    indexed, which for a large source takes minutes."""
+    indexed = []
+
+    class Indexed(block_diff._SourceBlocks):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            indexed.append(path)
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            assert indexed, "the target was read before the source was indexed"
+            return super().read(size)
+
+    monkeypatch.setattr(block_diff, "_SourceBlocks", Indexed)
+    source = tmp_path / "source"
+    source.write_bytes(SHIFTED_SOURCE)
+    stats = block_diff.encode(source, Target(SHIFTED_TARGET), io.BytesIO())
+    assert stats.target_digest == _sha(SHIFTED_TARGET)
+
+
 def test_without_resync_every_run_stays_on_the_grid(tmp_path):
     """What a consumer before literal runs of any length reads: nothing is found."""
     delta, stats = _encode_stream(
