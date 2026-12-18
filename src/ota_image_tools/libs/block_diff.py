@@ -14,9 +14,12 @@
 """The partition delta of spec/partition_image.md: a block diff, and its container.
 
 The new image is described as runs of 4 KiB blocks that are copies of blocks the old
-image already has (named by offset), all zeros, or literal bytes; the literals travel
-zstd-compressed. The container is a tar of `ops.json` then `literals.zst`, in that
-order, so that it can be applied from a stream that cannot seek.
+image already has (named by offset) or all zeros, and literal runs of any length
+between them; the literals travel zstd-compressed. A literal run of any length is what
+lets the runs after it follow a target whose data is not on its own 4 KiB grid, such
+as an image inside an archive whose members start on 512-byte boundaries. The
+container is a tar of `ops.json` then `literals.zst`, in that order, so that it can be
+applied from a stream that cannot seek.
 
 Only the encoder needs the `zstandard` module: the reader and the reconstruction are
 the standard library, for a consumer (the USB installer) that vendors this package
@@ -145,10 +148,17 @@ class Ops:
                 raise BlockDiffError(f"{OPS_MEMBER}: op {n} is malformed: {item!r}")
             kind = item[0]
             length = _positive_int(item[1], f"op {n} length")
-            # Runs are whole blocks; only the last may end in the image's partial one.
-            if n != last and length % block_size:
+            # Copies and zeros are whole blocks; only the last run may end in the
+            # image's partial one. A literal run may be of any length: it is what
+            # moves the runs after it onto the grid the source's blocks lie on.
+            if kind != LITERAL and n != last and length % block_size:
                 raise BlockDiffError(
                     f"{OPS_MEMBER}: op {n} is {length} bytes, not whole blocks"
+                )
+            # Two literal runs in a row are one: what bounds the runs per block.
+            if kind == LITERAL and ops and ops[-1].kind == LITERAL:
+                raise BlockDiffError(
+                    f"{OPS_MEMBER}: op {n} is a literal run after a literal run"
                 )
             if kind == COPY:
                 if len(item) != 3:
@@ -407,9 +417,10 @@ def open_delta(
 
 
 def ops_json_limit(target_size: int) -> int:
-    """The most `ops.json` can take for an image of `target_size` bytes: one run per
-    block at most, since runs are whole blocks."""
-    return _OPS_JSON_HEAD + -(-target_size // BLOCK_SIZE) * _OPS_JSON_PER_RUN
+    """The most `ops.json` can take for an image of `target_size` bytes: two runs per
+    block at most, since copies and zeros are whole blocks and a literal run never
+    follows a literal run. The few runs past that bound fit in the head's allowance."""
+    return _OPS_JSON_HEAD + 2 * -(-target_size // BLOCK_SIZE) * _OPS_JSON_PER_RUN
 
 
 class Reconstruction(io.RawIOBase):

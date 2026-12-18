@@ -105,14 +105,17 @@ Firmware is slotted by the platform where it is slotted at all, and on a platfor
 
 ### Partition Delta
 
-A delta is a **block diff**: the target image described as runs of fixed-size blocks that are copies of blocks the source already holds (named by offset), all zeros, or literal bytes the source does not have.
+A delta is a **block diff**: the target described as runs of fixed-size blocks that are copies of blocks the source already holds (named by offset) or all zeros, and runs of literal bytes the source does not have.
 A filesystem image is made of blocks — ext4 places data and metadata on 4 KiB boundaries — so a file that moved between two builds is still found, block by block, wherever it went, and nothing is windowed: a source of any size is diffed in one pass on each side.
+A literal run may be of any length, so the runs after it need not lie on the target's own 4 KiB grid: a target that holds the source's blocks at an offset that is not a multiple of the block size — a partition image inside an archive whose members start on 512-byte boundaries — is described by the same copies, shifted by the literal run before them.
 It is the block model platform updaters use for their own packages, so one pipeline shape — old image and new image in, delta out — serves every platform.
 
 The blob is a **tar of two members, in this order**, so that it can be applied from a stream that cannot seek:
 
-- `ops.json` — `{"block_size": B, "target_size": T, "source_size": S, "ops": [...]}`, each op one of `["c", length, source_offset]` (copy from the source), `["z", length]` (zeros) or `["l", length]` (the next `length` literal bytes). `block_size` is `4096`. Lengths sum to `target_size`; every run but the last is a whole number of blocks, a copy starts on a block boundary and stays inside `source_size`.
-  There is thus at most one run per block of the target, and `ops.json` takes at most 64 bytes per block plus 4 KiB: a consumer MAY refuse a larger member before reading it.
+- `ops.json` — `{"block_size": B, "target_size": T, "source_size": S, "ops": [...]}`, each op one of `["c", length, source_offset]` (copy from the source), `["z", length]` (zeros) or `["l", length]` (the next `length` literal bytes). `block_size` is `4096`. Lengths sum to `target_size`.
+  A copy or zero run is a whole number of blocks unless it is the last run; a literal run is of any positive length and never follows another literal run. A copy starts on a block boundary of the source and stays inside `source_size`.
+  There are thus at most two runs per block of the target, and `ops.json` takes at most 128 bytes per block plus 4 KiB: a consumer MAY refuse a larger member before reading it.
+  Before ota-image-libs 0.11.0 every run but the last was a whole number of blocks: a consumer that predates it refuses a delta with a literal run that is not, before writing anything.
 - `literals.zst` — the literal runs, in target order, as one zstd stream compressed with long-range matching over a window of at most 128 MiB (`--long=27`), which a plain `zstd -d` accepts without a flag. The window is what shrinks them: the literals of a rebuild are largely compressed data, which a wider window finds repeated and a higher level does not.
 
 Applying it reads the source at the offsets the runs name, decodes the literals as a stream and writes the result straight to the partition, hashing on the way: the source is never copied, and memory is bounded by the decoder's window and the runs, which an image of many small changes makes many.

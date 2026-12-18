@@ -264,6 +264,63 @@ def test_only_the_last_run_may_end_in_a_partial_block():
     assert ops.ops == [Op(COPY, BS, 0), Op(ZERO, BS - 100)]
 
 
+def test_a_literal_run_may_be_of_any_length():
+    """What moves the copies after it off the target's grid: the source's blocks may
+    lie at any offset of the target, a copy still starts on a block of the source."""
+    runs = [[LITERAL, 2560], [COPY, BS, BS], [LITERAL, 1], [ZERO, 2 * BS]]
+    runs += [[LITERAL, BS - 1], [COPY, 100, 0]]
+    obj = {
+        "block_size": BS,
+        "target_size": 2560 + 4 * BS + 100,
+        "source_size": 2 * BS,
+        "ops": runs,
+    }
+    ops = Ops.from_json(json.dumps(obj).encode(), target_size=obj["target_size"])
+    assert [op.to_json() for op in ops.ops] == runs
+    assert Ops.from_json(ops.to_json()) == ops
+
+
+@pytest.mark.parametrize(
+    "runs, message",
+    [
+        ([[LITERAL, 100], [ZERO, BS + 1], [LITERAL, BS - 101]], "op 1 is 4097 bytes"),
+        ([[LITERAL, 100], [COPY, BS - 100, 0], [ZERO, BS]], "op 1 is 3996 bytes"),
+        (
+            [[LITERAL, 100], [COPY, BS, 512], [LITERAL, BS - 100]],
+            "not a block boundary",
+        ),
+        (
+            [[LITERAL, 100], [LITERAL, BS - 100], [ZERO, BS]],
+            "op 1 is a literal run after a literal run",
+        ),
+    ],
+)
+def test_off_the_grid_only_literal_runs_are_free(runs, message):
+    """A copy or a zero run is still whole blocks, a copy still starts on a block of
+    the source, and two literal runs in a row are one: what bounds the runs."""
+    obj = {"block_size": BS, "target_size": 2 * BS, "source_size": 2 * BS, "ops": runs}
+    with pytest.raises(BlockDiffError, match=message):
+        Ops.from_json(json.dumps(obj).encode(), target_size=2 * BS)
+
+
+def test_ops_json_of_two_runs_per_block_is_within_the_bound():
+    """A literal run and a copy per block, the most the rules allow: read, not refused
+    as too large, even padded out to the bound."""
+    blocks = 8
+    runs = [Op(LITERAL, 1), Op(COPY, BS, 0)] * (blocks - 1) + [Op(LITERAL, BS - 7)]
+    ops = Ops(BS, blocks * BS, BS, runs).to_json()
+    limit = block_diff.ops_json_limit(blocks * BS)
+    assert len(ops) < limit
+    padded = ops + b" " * (limit - len(ops))
+    delta = _tar([(OPS_MEMBER, padded), (LITERALS_MEMBER, b"")])
+    with open_delta(io.BytesIO(delta), target_size=blocks * BS) as d:
+        assert d.ops.ops == runs
+    over = _tar([(OPS_MEMBER, padded + b" "), (LITERALS_MEMBER, b"")])
+    with pytest.raises(BlockDiffError, match="more than the runs"):
+        with open_delta(io.BytesIO(over), target_size=blocks * BS):
+            pass
+
+
 def test_ops_json_larger_than_the_runs_of_the_image_take_is_not_read(monkeypatch):
     """The bound is checked on the tar header, before a byte of the member is read."""
     ops = Ops(BS, BS, BS, [Op(COPY, BS, 0)]).to_json()
@@ -348,6 +405,19 @@ def test_a_rebuild_is_reconstructed_from_the_slot_and_the_literals(tmp_path):
     source = _image(1, 2, 3, 4, 0, 5)
     target = _image(5, 1, 9, 0, 0, 4) + b"tail"
     delta, _ = _encode(tmp_path, source, target)
+    assert _apply(tmp_path, delta, source, target) == target
+
+
+@zstd_needed
+def test_runs_off_the_target_grid_are_reconstructed(tmp_path):
+    source = _image(1, 2)
+    head = b"h" * 2560
+    target = head + _image(2) + b"x" + _image(1, 0) + b"t" * 100
+    runs = [Op(LITERAL, 2560), Op(COPY, BS, BS), Op(LITERAL, 1), Op(COPY, BS, 0)]
+    runs += [Op(ZERO, BS), Op(LITERAL, 100)]
+    delta = _delta_with_literals(
+        Ops(BS, len(target), len(source), runs), head + b"x" + b"t" * 100
+    )
     assert _apply(tmp_path, delta, source, target) == target
 
 
