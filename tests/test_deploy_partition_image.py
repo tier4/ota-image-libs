@@ -22,6 +22,7 @@ import io
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,7 @@ from ota_image_tools.libs.deploy_partition_image import (
     check_verity_pairing,
     delta_applies_to,
     device_size,
+    reconstructed,
     source_digest,
     verify_verity,
     verity_params_in,
@@ -164,7 +166,7 @@ def test_a_delta_reconstructs_the_target_and_the_result_is_checked(tmp_path):
     with open(patch, "wb") as out:
         block_diff.encode(src_file, tgt_file, out)
     dst = _blob(tmp_path, "dst", b"\0" * len(target))
-    with open(patch, "rb") as stream:
+    with io.BytesIO(patch.read_bytes()) as stream:
         apply_delta(
             stream,
             dst,
@@ -197,6 +199,104 @@ def test_a_delta_onto_the_device_it_reads_from_is_refused(tmp_path):
                 target_digest=_sha(before),
             )
     assert slot.read_bytes() == before
+
+
+def _package(tmp_path: Path) -> tuple[Path, bytes, Path]:
+    """A source partition, and a package that holds it changed, off the block grid
+    (an archive member starts on a 512-byte boundary), between other members; its
+    delta against the partition."""
+    source = os.urandom(64 * 4096)
+    image = bytearray(source)
+    image[10 * 4096 : 11 * 4096] = os.urandom(4096)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in (("boot.bin", os.urandom(5000)), ("rootfs.img", image)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(bytes(data)))
+    package = buf.getvalue()
+    src_file = _blob(tmp_path, "rootfs_a", source + os.urandom(4096))
+    patch = tmp_path / "package.delta"
+    with open(patch, "wb") as out:
+        block_diff.encode(
+            _blob(tmp_path, "source.img", source), io.BytesIO(package), out
+        )
+    return src_file, package, patch
+
+
+def _reconstructed(patch: Path, src_file: Path, package: bytes, **kw):
+    kw.setdefault("target_digest", f"sha256:{_sha(package)}")
+    return reconstructed(
+        io.BytesIO(patch.read_bytes()),
+        source_dev=src_file,
+        source_digest_hex=f"sha256:{_sha(src_file.read_bytes()[: 64 * 4096])}",
+        source_size=64 * 4096,
+        target_size=len(package),
+        **kw,
+    )
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_package_is_reconstructed_as_a_stream_and_unpacked_on_the_way(tmp_path):
+    """What an agent hands the platform's updater: the package, unpacked as it is
+    read, from the running slot and the delta; nothing staged whole."""
+    src_file, package, patch = _package(tmp_path)
+    assert patch.stat().st_size < len(package) // 4  # the partition is found in it
+    with _reconstructed(patch, src_file, package) as stream:
+        with tarfile.open(fileobj=stream, mode="r|") as tar:
+            names = [m.name for m in tar]
+        while stream.read(65536):  # the archive's padding, past its end marker
+            pass
+    assert names == ["boot.bin", "rootfs.img"]
+    with _reconstructed(patch, src_file, package) as stream:
+        assert b"".join(iter(lambda: stream.read(1 << 20), b"")) == package
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_reconstruction_that_is_not_the_package_fails_the_read_that_ends_it(
+    tmp_path,
+):
+    src_file, package, patch = _package(tmp_path)
+    with pytest.raises(PartitionDeployError, match="its descriptor says"):
+        with _reconstructed(patch, src_file, package, target_digest=HASH) as stream:
+            while stream.read(4096):
+                pass
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_reconstruction_left_unread_is_not_a_verdict(tmp_path):
+    src_file, package, patch = _package(tmp_path)
+    with pytest.raises(
+        PartitionDeployError, match="bytes were read; it is not checked"
+    ):
+        with _reconstructed(patch, src_file, package) as stream:
+            stream.read(4096)
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_reconstruction_is_refused_before_a_byte_when_the_slot_is_elsewhere(
+    tmp_path,
+):
+    src_file, package, patch = _package(tmp_path)
+    with pytest.raises(PartitionDeployError, match="not at the version"):
+        with reconstructed(
+            io.BytesIO(patch.read_bytes()),
+            source_dev=src_file,
+            source_digest_hex=HASH,
+            source_size=64 * 4096,
+            target_size=len(package),
+            target_digest=_sha(package),
+        ):
+            raise AssertionError("not reached")
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_consumer_that_fails_sees_its_own_error(tmp_path):
+    src_file, package, patch = _package(tmp_path)
+    with pytest.raises(KeyError, match="the updater said no"):
+        with _reconstructed(patch, src_file, package) as stream:
+            stream.read(4096)
+            raise KeyError("the updater said no")
 
 
 @pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")

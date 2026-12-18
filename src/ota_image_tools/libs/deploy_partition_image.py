@@ -15,7 +15,8 @@
 
 The counterpart of `deploy_image`: streams partition images (raw, zstd-compressed or
 reconstructed from a block diff) onto devices, hashing on the way, and checks the
-result. Shared by the USB installer, the flash helper and the update agent, so it takes
+result; gives a block diff's target as a checked stream where it does not go to a
+device (a vendor package reconstructed for the platform's updater). Shared by the USB installer, the flash helper and the update agent, so it takes
 plain values (a size, a hex digest, a root hash) rather than descriptor types, and uses
 the standard library plus the `zstd` and `veritysetup` binaries: the installer vendors
 this package without the `zstandard` module.
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import logging
 import os
 import re
@@ -360,29 +362,68 @@ def write_compressed_image(
         return write_image(raw, size, dst_path, progress=progress, digest=digest)
 
 
-def apply_delta(
+class _Reconstructed(io.RawIOBase):
+    """A reconstruction as its consumer reads it: counted, hashed when there is a digest
+    to check it against, and checked by the read that completes it."""
+
+    def __init__(self, src: ByteSource, size: int, digest: str | None) -> None:
+        super().__init__()
+        self._src = src
+        self._size = size
+        self._want = _hex(digest) if digest is not None else None
+        self._hasher = hashlib.sha256()
+        self.read_bytes = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1, /) -> bytes:  # type: ignore[override]
+        data = self._src.read(size)
+        self.read_bytes += len(data)
+        if self._want is not None:
+            self._hasher.update(data)
+            if data and self.read_bytes == self._size:
+                got = self._hasher.hexdigest()
+                if got != self._want:
+                    raise PartitionDeployError(
+                        f"the reconstruction hashes to {got[:12]}…, not the "
+                        f"{self._want[:12]}… its descriptor says"
+                    )
+        return data
+
+    def readinto(self, buffer, /) -> int:
+        view = memoryview(buffer).cast("B")
+        data = self.read(len(view))
+        view[: len(data)] = data
+        return len(data)
+
+
+@contextlib.contextmanager
+def reconstructed(
     delta_stream: BinaryIO,
-    dst_path: Path,
     *,
     source_dev: Path,
     source_digest_hex: str,
     source_size: int,
     target_size: int,
-    target_digest: str,
-    progress: Callable[[int], None] | None = None,
+    target_digest: str | None,
     source_verified: bool = False,
-) -> int:
-    """Reconstruct the target onto `dst_path` from a block diff and the bytes on
-    `source_dev`, read in place.
+) -> Iterator[BinaryIO]:
+    """The target of a block diff as a stream, reconstructed run by run from the bytes
+    on `source_dev`, read in place, and the delta's literals, decoded on the way.
 
     Unless `source_verified`, the source is hashed first; the runs are checked against
-    the sizes before the first byte is written, and the result against `target_digest`.
+    the sizes before the first byte is given out. The stream yields `target_size` bytes
+    in pieces, then `b""`; with `target_digest` (sha256, `sha256:<hex>` or hex) the read
+    that completes them fails if they do not hash to it. Leaving the block without an
+    error is the verdict: it fails when the stream was not read to its end, or when
+    the delta carries literal bytes its runs do not use. Nothing read is to be acted on
+    before then.
     """
     if not can_apply_delta():
         raise PartitionDeployError(
             "this payload carries a delta but there is no zstd to decode its literals"
         )
-    _refuse_same_device(source_dev, dst_path)
     if not source_verified and not delta_applies_to(
         source_dev, source_digest_hex=source_digest_hex, source_size=source_size
     ):
@@ -409,13 +450,17 @@ def apply_delta(
                 raise PartitionDeployError(f"cannot read {source_dev}: {e}") from e
             try:
                 with zstd_decompressed(delta.literals) as literals:
-                    written = write_image(
+                    stream = _Reconstructed(
                         block_diff.Reconstruction(ops, fd, literals),
                         target_size,
-                        dst_path,
-                        progress=progress,
-                        digest=target_digest,
+                        target_digest,
                     )
+                    yield cast(BinaryIO, stream)
+                    if stream.read_bytes != target_size:
+                        raise PartitionDeployError(
+                            f"{stream.read_bytes} of the reconstruction's {target_size} "
+                            "bytes were read; it is not checked whole"
+                        )
                     if literals.read(1):
                         raise PartitionDeployError(
                             "the delta carries more literal bytes than its runs use"
@@ -424,7 +469,44 @@ def apply_delta(
                 os.close(fd)
     except block_diff.BlockDiffError as e:
         raise PartitionDeployError(f"the delta cannot be applied: {e}") from e
-    return written
+
+
+def apply_delta(
+    delta_stream: BinaryIO,
+    dst_path: Path,
+    *,
+    source_dev: Path,
+    source_digest_hex: str,
+    source_size: int,
+    target_size: int,
+    target_digest: str,
+    progress: Callable[[int], None] | None = None,
+    source_verified: bool = False,
+) -> int:
+    """Reconstruct the target onto `dst_path` from a block diff and the bytes on
+    `source_dev`, read in place.
+
+    Unless `source_verified`, the source is hashed first; the runs are checked against
+    the sizes before the first byte is written, and the result against `target_digest`.
+    """
+    if not can_apply_delta():
+        raise PartitionDeployError(
+            "this payload carries a delta but there is no zstd to decode its literals"
+        )
+    _refuse_same_device(source_dev, dst_path)
+    # The writer hashes what it writes: the reconstruction need not hash it again.
+    with reconstructed(
+        delta_stream,
+        source_dev=source_dev,
+        source_digest_hex=source_digest_hex,
+        source_size=source_size,
+        target_size=target_size,
+        target_digest=None,
+        source_verified=source_verified,
+    ) as target:
+        return write_image(
+            target, target_size, dst_path, progress=progress, digest=target_digest
+        )
 
 
 def _refuse_same_device(source: Path, dst: Path) -> None:
