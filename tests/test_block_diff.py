@@ -198,6 +198,236 @@ def test_the_literals_are_compressed_with_a_window_a_plain_decoder_accepts(tmp_p
 def test_an_empty_target_is_refused(tmp_path):
     with pytest.raises(ValueError, match="empty"):
         _encode(tmp_path, _image(1), b"")
+    with pytest.raises(ValueError, match="empty"):
+        encode(tmp_path / "source.img", _Pipe(b""), io.BytesIO())
+
+
+# --- a target off the source's grid -----------------------------------------------------
+
+
+class _Pipe:
+    """A stream that cannot seek nor say its size, and reads short: what the encoder
+    takes from a decoder."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._data.read(min(size, 1000) if size > 0 else size)
+
+
+def _encode_stream(
+    tmp_path: Path, source: bytes, target: bytes, **kw
+) -> tuple[bytes, block_diff.Stats]:
+    src = tmp_path / "source.img"
+    src.write_bytes(source)
+    out = io.BytesIO()
+    stats = encode(src, _Pipe(target), out, **kw)
+    return out.getvalue(), stats
+
+
+def _junk(n: int, seed: int = 0) -> bytes:
+    return (hashlib.sha256(f"junk{seed}".encode()).digest() * (n // 32 + 1))[:n]
+
+
+SHIFTED_SOURCE = _image(*range(1, 33))
+# The source 2560 bytes in, one block of it changed, and bytes after it.
+SHIFTED_TARGET = (
+    _junk(2560)
+    + SHIFTED_SOURCE[: 5 * BS]
+    + _block(99)
+    + SHIFTED_SOURCE[6 * BS :]
+    + b"t" * 100
+)
+
+
+def test_a_source_off_the_targets_grid_is_found_block_by_block(tmp_path):
+    """The source's first block is found 2560 bytes in; from there the target is read
+    on the source's grid, so the changed block is one block of literal bytes."""
+    delta, stats = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, 2560],
+        [COPY, 5 * BS, 0],
+        [LITERAL, BS],
+        [COPY, 26 * BS, 6 * BS],
+        [LITERAL, 100],
+    ]
+    assert stats.target_size == len(SHIFTED_TARGET)
+    assert stats.target_digest == _sha(SHIFTED_TARGET)
+    assert (stats.copied, stats.literal) == (31 * BS, 2560 + BS + 100)
+
+
+@zstd_needed
+def test_a_source_off_the_targets_grid_is_reconstructed(tmp_path):
+    delta, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    assert _apply(tmp_path, delta, SHIFTED_SOURCE, SHIFTED_TARGET) == SHIFTED_TARGET
+
+
+def test_a_stream_and_a_file_give_the_same_delta(tmp_path):
+    from_file, _ = _encode(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    from_stream, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    assert from_file == from_stream
+
+
+def test_without_resync_every_run_stays_on_the_grid(tmp_path):
+    """What a consumer before literal runs of any length reads: nothing is found."""
+    delta, stats = _encode_stream(
+        tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=False
+    )
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, len(SHIFTED_TARGET)]
+    ]
+    assert stats.copied == 0
+
+
+@zstd_needed
+def test_an_image_inside_a_streamed_archive_is_found_and_reconstructed(tmp_path):
+    """A package: an archive whose image member starts on a 512-byte boundary that is
+    not a block boundary, between members the source does not have. The image is a
+    rebuild of the source: two blocks changed, one moved, a run of zeros."""
+    source = _image(*range(1, 65)) + _image(0, 0, 0) + _image(*range(65, 97))
+    blocks = [source[i : i + BS] for i in range(0, len(source), BS)]
+    blocks[10] = _block(1000)
+    blocks[40] = _block(1001)
+    blocks[20], blocks[90] = blocks[90], blocks[20]
+    image = b"".join(blocks)
+    archive = _tar(
+        [("boot.bin", _junk(5000, 1)), ("rootfs.img", image), ("manifest", b"{}")]
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        assert tar.getmember("rootfs.img").offset_data % BS == 2048
+
+    delta, stats = _encode_stream(tmp_path, source, archive)
+    ops = _ops_of(delta).ops
+    assert all(op.source_offset % BS == 0 for op in ops if op.kind == COPY)
+    assert stats.copied + stats.zero >= len(image) - 2 * BS
+    assert stats.literal <= len(archive) - len(image) + 2 * BS + 2 * BS
+    assert _apply(tmp_path, delta, source, archive) == archive
+
+
+def test_a_source_block_across_two_changed_blocks_moves_the_grid(tmp_path):
+    """The one case a target on its source's grid encodes otherwise than block by
+    block: the 4 KiB across two changed blocks is a block of the source. It is copied,
+    and the grid moves back at the next block that matches on it."""
+    source = _image(1, 2)
+    target = _junk(3584) + _block(1) + _junk(512, 1) + _block(2)
+    delta, _ = _encode_stream(tmp_path, source, target)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, 3584],
+        [COPY, BS, 0],
+        [LITERAL, 512],
+        [COPY, BS, BS],
+    ]
+
+
+def test_a_zero_window_does_not_move_the_grid(tmp_path):
+    """Zeros say nothing about where the source lies: two changed blocks whose 4 KiB
+    across are zeros stay two literal blocks, as before."""
+    source = _image(1, 2)
+    target = _junk(2048) + bytes(4096) + _junk(2048, 1) + _block(2)
+    delta, _ = _encode_stream(tmp_path, source, target)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, 2 * BS],
+        [COPY, BS, BS],
+    ]
+
+
+def _grid_runs(source: bytes, target: bytes) -> list:
+    """The runs of a target read block by block on its source's grid: zeros, the same
+    offset, anywhere, or literal bytes; what the encoder has always written."""
+    blocks = [source[i : i + BS] for i in range(0, len(source), BS)]
+    first: dict = {}
+    for n, b in enumerate(blocks):
+        if b != bytes(BS):
+            first.setdefault(b, n * BS)
+    runs: list = []
+    for at in range(0, len(target), BS):
+        b = target[at : at + BS]
+        if b == bytes(len(b)):
+            run = [ZERO, len(b)]
+        elif at < len(source) and blocks[at // BS] == b:
+            run = [COPY, len(b), at]
+        elif b in first:
+            run = [COPY, len(b), first[b]]
+        else:
+            run = [LITERAL, len(b)]
+        last = runs[-1] if runs else None
+        if last and last[0] == run[0] and (run[0] != COPY or sum(last[1:]) == run[2]):
+            last[1] += run[1]
+        else:
+            runs.append(run)
+    return runs
+
+
+def test_a_target_on_its_sources_grid_encodes_as_before(tmp_path):
+    """Partition image against partition image: changed blocks that are half zeros,
+    blocks of one byte repeated, moved and duplicated blocks, partial last blocks.
+    The runs are the block-by-block ones and the delta is the one `resync=False`
+    writes, byte for byte."""
+    import random
+
+    rng = random.Random(4096)
+
+    def block() -> bytes:
+        cut = rng.randrange(512, BS, 512)
+        return rng.choice(
+            [
+                bytes(BS),
+                b"\xff" * BS,
+                rng.randbytes(BS),
+                rng.randbytes(cut) + bytes(BS - cut),
+                bytes(cut) + rng.randbytes(BS - cut),
+                b"\xff" * cut + rng.randbytes(BS - cut),
+            ]
+        )
+
+    for _ in range(60):
+        src_blocks = [block() for _ in range(rng.randint(1, 24))]
+        tgt_blocks = []
+        for n in range(rng.randint(1, 28)):
+            kept = src_blocks[min(n, len(src_blocks) - 1)]
+            tgt_blocks.append(
+                rng.choice([kept, kept, rng.choice(src_blocks), block(), block()])
+            )
+        source = b"".join(src_blocks) + rng.randbytes(rng.choice([0, 0, 100]))
+        target = b"".join(tgt_blocks) + rng.randbytes(rng.choice([0, 0, 1000]))
+        delta, _ = _encode(tmp_path, source, target, level=3)
+        assert [op.to_json() for op in _ops_of(delta).ops] == _grid_runs(source, target)
+        on_grid, _ = _encode(tmp_path, source, target, level=3, resync=False)
+        assert delta == on_grid
+
+
+def test_a_long_literal_stretch_is_held_a_few_blocks_at_a_time(tmp_path, monkeypatch):
+    """The target is never held whole: a literal stretch is written as it is passed."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    held = []
+    reach = block_diff._ReadAhead.reach
+
+    def recording(self, need, keep):
+        end = reach(self, need, keep)
+        held.append(len(self.buf))
+        return end
+
+    monkeypatch.setattr(block_diff._ReadAhead, "reach", recording)
+    source = _image(*range(1, 17))
+    target = _junk(64 * BS + 1536) + source + _junk(64 * BS, 1)
+    delta, stats = _encode_stream(tmp_path, source, target)
+    assert max(held) <= 3 * BS
+    assert stats.copied == len(source)
+    assert [op.kind for op in _ops_of(delta).ops] == [LITERAL, COPY, LITERAL]
+
+
+def test_ops_json_of_a_target_that_shifts_at_every_block_is_within_the_bound(
+    tmp_path,
+):
+    """512 bytes before each block of the source: a literal run and a copy per block,
+    the most runs the encoder writes."""
+    source = _image(*range(1, 65))
+    target = b"".join(_junk(512, n) + source[n * BS : (n + 1) * BS] for n in range(64))
+    delta, stats = _encode_stream(tmp_path, source, target)
+    assert stats.runs == 128 and stats.copied == len(source)
+    with open_delta(io.BytesIO(delta), target_size=len(target)) as d:
+        assert d.ops.ops[:2] == [Op(LITERAL, 512), Op(COPY, BS, 0)]
 
 
 # --- the ops ----------------------------------------------------------------------------

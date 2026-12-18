@@ -37,7 +37,16 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Iterator, List, NamedTuple, Optional
+from typing import (
+    TYPE_CHECKING,
+    BinaryIO,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 if TYPE_CHECKING:
     import zstandard
@@ -47,6 +56,9 @@ OPS_MEMBER = "ops.json"
 LITERALS_MEMBER = "literals.zst"
 
 BLOCK_SIZE = 4096  # ext4's block size
+# Where the encoder looks for the source again in a literal stretch: an archive's
+# members start on 512-byte boundaries, so an image inside one lies on this grid.
+RESYNC_STEP = 512
 LITERALS_WINDOW_LOG = 27  # 128 MiB: the largest window a plain `zstd -d` accepts
 
 COPY = "c"
@@ -259,90 +271,222 @@ def compressor(level: int) -> zstandard.ZstdCompressor:
     return zstandard.ZstdCompressor(compression_params=params)
 
 
-def encode(source: Path, target: Path, out: BinaryIO, *, level: int = 19) -> Stats:
+def encode(
+    source: Path,
+    target: Union[Path, BinaryIO],
+    out: BinaryIO,
+    *,
+    level: int = 19,
+    resync: bool = True,
+) -> Stats:
     """Write the delta that turns `source` into `target` onto `out`.
 
+    `source` is a file. `target` is a file, or a binary stream read once and in order
+    (a pipe will do): its size and digest are taken on the way, in `Stats`. Memory
+    holds the source's block hashes, the runs and a read buffer, never the target.
+
     Every block of the target is looked up among the blocks of the source: at the same
-    offset first, so that an unchanged region is one long copy, then anywhere.
+    offset first, so that an unchanged region is one long copy, then anywhere. A block
+    found nowhere starts a literal stretch, and the encoder looks for where the target
+    meets the source again: block by block on the grid it is on, and in between, in
+    steps of `RESYNC_STEP` bytes, for a whole block of the source. One found off the
+    grid moves the grid there, so that a target holding the source at an offset that
+    is not a multiple of the block size is found block by block too.
+
+    A block on the grid wins over one off it, and only a source block moves the grid:
+    a zero window says nothing about where the source lies. A target on its source's
+    grid (a partition image against a partition image) thus encodes as it did before
+    literal runs could be of any length, unless the 4 KiB across two changed blocks of
+    it is a block of the source. `resync=False` never leaves the grid: every run is
+    whole blocks, as a consumer before ota-image-libs 0.11.0 requires.
     """
-    block_size = BLOCK_SIZE
-    source_size = source.stat().st_size
-    target_size = target.stat().st_size
-    if target_size == 0:
-        raise ValueError(f"{target} is empty")
+    with contextlib.ExitStack() as stack:
+        if isinstance(target, (str, os.PathLike)):
+            if Path(target).stat().st_size == 0:
+                raise ValueError(f"{target} is empty")
+            target = stack.enter_context(open(target, "rb"))
+        tgt = _ReadAhead(target)
+        if tgt.reach(BLOCK_SIZE, 0) == 0:
+            raise ValueError("the target is empty")
+        src = _SourceBlocks(source)
 
-    zero = bytes(block_size)
-    zero_hash = _hash(zero)
-    # Every source block's hash by block number, for the same-offset check, and the
-    # first offset of each distinct hash, for a block that moved.
-    hashes = bytearray()
-    first: dict = {}
-    offset = 0
-    source_sha = hashlib.sha256()
-    for block in _blocks(source, block_size):
-        source_sha.update(block)
-        h = _hash(block)
-        hashes += h
-        if h != zero_hash and h not in first:
-            first[h] = offset
-        offset += len(block)
+        ops: List[Op] = []
 
-    ops: List[Op] = []
-    copied = zero_bytes = literal = 0
+        def push(kind: str, length: int, source_offset: int = 0) -> None:
+            if ops:
+                last = ops[-1]
+                if last.kind == kind and (
+                    kind != COPY or last.source_offset + last.length == source_offset
+                ):
+                    ops[-1] = Op(kind, last.length + length, last.source_offset)
+                    return
+            ops.append(Op(kind, length, source_offset))
 
-    def push(kind: str, length: int, source_offset: int = 0) -> None:
-        if ops:
-            last = ops[-1]
-            if last.kind == kind and (
-                kind != COPY or last.source_offset + last.length == source_offset
-            ):
-                ops[-1] = Op(kind, last.length + length, last.source_offset)
-                return
-        ops.append(Op(kind, length, source_offset))
-
-    with tempfile.TemporaryFile() as literals:
+        literals = stack.enter_context(tempfile.TemporaryFile())
         with compressor(level).stream_writer(literals, closefd=False) as writer:
-            offset = 0
-            target_sha = hashlib.sha256()
-            for block in _blocks(target, block_size):
-                target_sha.update(block)
-                n = len(block)
-                if block == zero[:n]:
-                    push(ZERO, n)
-                    zero_bytes += n
+            pos = 0
+            while tgt.reach(pos + BLOCK_SIZE, pos) > pos:
+                block = tgt.window(pos)
+                found = src.match(block, pos)
+                if found is None:
+                    end = _literal_stretch(src, tgt, writer, pos, resync=resync)
+                    push(LITERAL, end - pos)
+                    pos = end
                 else:
-                    h = _hash(block)
-                    i = offset // block_size * _HASH_SIZE
-                    if hashes[i : i + _HASH_SIZE] == h:
-                        push(COPY, n, offset)
-                        copied += n
-                    elif h in first:
-                        push(COPY, n, first[h])
-                        copied += n
-                    else:
-                        push(LITERAL, n)
-                        literal += n
-                        writer.write(block)
-                offset += n
+                    push(found[0], len(block), found[1])
+                    pos += len(block)
         literal_compressed = literals.tell()
         literals.seek(0)
 
-        ops_json = Ops(block_size, target_size, source_size, ops).to_json()
+        result = Ops(BLOCK_SIZE, tgt.end, src.size, ops)
+        ops_json = result.to_json()
         with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
             tar.addfile(_member(OPS_MEMBER, len(ops_json)), io.BytesIO(ops_json))
             tar.addfile(_member(LITERALS_MEMBER, literal_compressed), literals)
 
     return Stats(
-        target_size=target_size,
-        source_size=source_size,
-        target_digest=target_sha.hexdigest(),
-        source_digest=source_sha.hexdigest(),
-        copied=copied,
-        zero=zero_bytes,
-        literal=literal,
+        target_size=tgt.end,
+        source_size=src.size,
+        target_digest=tgt.sha.hexdigest(),
+        source_digest=src.digest,
+        copied=result.bytes_of(COPY),
+        zero=result.bytes_of(ZERO),
+        literal=result.bytes_of(LITERAL),
         literal_compressed=literal_compressed,
         runs=len(ops),
     )
+
+
+class _SourceBlocks:
+    """The source's blocks by hash, for the target's windows to be found among."""
+
+    def __init__(self, path: Path) -> None:
+        self.zero = bytes(BLOCK_SIZE)
+        zero_hash = _hash(self.zero)
+        # Every block's hash by block number, for the same-offset check, and the first
+        # offset of each distinct hash, for a block that moved.
+        self.hashes = bytearray()
+        self.first: dict = {}
+        sha = hashlib.sha256()
+        offset = 0
+        for block in _blocks(path, BLOCK_SIZE):
+            sha.update(block)
+            h = _hash(block)
+            self.hashes += h
+            if h != zero_hash and h not in self.first:
+                self.first[h] = offset
+            offset += len(block)
+        self.size = offset
+        self.digest = sha.hexdigest()
+        # Target offset minus source offset on the grid the target is read on: 0 until
+        # a source block is found off the grid, then that block's.
+        self.shift = 0
+
+    def match(self, block: bytes, at: int) -> Optional[Tuple[str, int]]:
+        """What the target's window at `at`, on the grid, is: zeros, or a copy from the
+        source, at the same place first; None if neither."""
+        if block == self.zero[: len(block)]:
+            return ZERO, 0
+        h = _hash(block)
+        s = at - self.shift
+        if s >= 0 and not s % BLOCK_SIZE:
+            i = s // BLOCK_SIZE * _HASH_SIZE
+            if self.hashes[i : i + _HASH_SIZE] == h:
+                return COPY, s
+        found = self.first.get(h)
+        return None if found is None else (COPY, found)
+
+    def find(self, block: bytes) -> Optional[int]:
+        """Where in the source a whole block of the target off the grid is, if it is a
+        block of the source other than zeros."""
+        return self.first.get(_hash(block))
+
+
+class _ReadAhead:
+    """The target, read once and in order, and hashed on the way: held in memory from
+    the earliest byte still to be written to the furthest window looked at."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self.sha = hashlib.sha256()
+        self.buf = b""
+        self.base = 0  # the target offset of buf[0]
+        self.end = 0  # the target offset the buffer reaches
+        self.eof = False
+
+    def reach(self, need: int, keep: int) -> int:
+        """Hold the target up to offset `need`, or to its end, reading on and dropping
+        what lies before `keep`; the offset it is held up to."""
+        if need <= self.end or self.eof:
+            return self.end
+        parts = [self.buf[keep - self.base :]]
+        while self.end < need:
+            chunk = self._stream.read(_READ_SIZE)
+            if not chunk:
+                self.eof = True
+                break
+            self.sha.update(chunk)
+            parts.append(chunk)
+            self.end += len(chunk)
+        self.buf = b"".join(parts)
+        self.base = keep
+        return self.end
+
+    def window(self, at: int, size: int = BLOCK_SIZE) -> bytes:
+        """The target's `size` bytes at `at`, fewer where it ends."""
+        i = at - self.base
+        return self.buf[i : i + size]
+
+    def view(self, start: int, end: int) -> memoryview:
+        return memoryview(self.buf)[start - self.base : end - self.base]
+
+
+def _literal_stretch(
+    src: _SourceBlocks,
+    tgt: _ReadAhead,
+    writer: BinaryIO,
+    start: int,
+    *,
+    resync: bool,
+) -> int:
+    """Write the literal bytes from `start`, whose window matched nothing, on to the next
+    window that matches; that window's offset, or the target's end.
+
+    Each step looks a block on, at the next window on the grid. With `resync` it first
+    looks at the windows before that one, `RESYNC_STEP` bytes apart, for a block of the
+    source: the first found moves the grid there, unless the window on the grid matches
+    as well.
+    """
+    written = at = start
+    while True:
+        nxt = at + BLOCK_SIZE
+        end = tgt.reach(nxt + BLOCK_SIZE, written)
+        resume = None
+        if resync:
+            for q in range(
+                at + RESYNC_STEP, min(nxt, end - BLOCK_SIZE + 1), RESYNC_STEP
+            ):
+                found = src.find(tgt.window(q))
+                if found is None:
+                    continue
+                if nxt < end and src.match(tgt.window(nxt), nxt) is not None:
+                    resume = nxt
+                else:
+                    resume = q
+                    src.shift = q - found
+                break
+        if resume is None:
+            if nxt >= end:
+                resume = end
+            elif src.match(tgt.window(nxt), nxt) is not None:
+                resume = nxt
+        if resume is not None:
+            writer.write(tgt.view(written, resume))
+            return resume
+        # Nothing before `nxt` matches: written as it is passed, so that memory holds
+        # a few blocks of a literal stretch, however long.
+        writer.write(tgt.view(written, nxt))
+        written = at = nxt
 
 
 def _member(name: str, size: int) -> tarfile.TarInfo:
