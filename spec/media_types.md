@@ -40,7 +40,7 @@ These media types are specific to the [partition-based payload](partition_image.
 | `application/vnd.tier4.ota.partition-based-ota-image.partition.v1` | a raw partition image blob |
 | `application/vnd.tier4.ota.partition-based-ota-image.partition.v1+zstd` | the same, stored zstd-compressed (see [Compressed Blobs](partition_image.md#compressed-blobs)) |
 | `application/vnd.tier4.ota.partition-based-ota-image.boot-files.v1.tar` | the boot files of a slot, as a tar |
-| `application/vnd.tier4.ota.partition-based-ota-image.partition-delta.v1.tar` | a [block diff](partition_image.md#partition-delta) that reconstructs a partition image from an earlier one |
+| `application/vnd.tier4.ota.partition-based-ota-image.partition-delta.v1.tar` | a [block diff](partition_image.md#partition-delta) that reconstructs a partition image, a data image or a vendor package from bytes the device holds |
 | `application/vnd.tier4.ota.partition-based-ota-image.vendor-package.v1` | an opaque package applied by the platform's own updater |
 | `application/vnd.tier4.ota.partition-based-ota-image.vendor-package.v1+zstd` | the same, stored zstd-compressed |
 | `application/vnd.tier4.ota.partition-based-ota-image.data-image.v1` | a [data image](partition_image.md#data-image-entry): a read-only filesystem image kept as a file outside the slots and mounted at a path |

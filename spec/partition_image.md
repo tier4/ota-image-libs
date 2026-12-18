@@ -19,7 +19,7 @@ The image manifest of a partition-based payload is an OCI image manifest (`appli
 The two kinds are told apart by the manifest's descriptor in the image index, whose `artifactType` is `application/vnd.tier4.ota.partition-based-ota-image.v1` and is REQUIRED; the manifest itself does not carry it.
 
 - **`config`** points to the [partition image config](#partition-image-config).
-- **`layers`** lists every blob the payload ships — each partition image or, for a partition shipped as a delta, the delta; the boot files tar; each data image or its delta; the firmware package; the vendor package — so that tools can account for them without reading the config.
+- **`layers`** lists every blob the payload ships — each partition image or, for a partition shipped as a delta, the delta; the boot files tar; each data image or its delta; the firmware package; the vendor package or its delta — so that tools can account for them without reading the config.
 - **`annotations`** are the same as the file-based [image manifest](image_manifest.md#annotations-for-image-manifest): `vnd.tier4.pilot-auto.platform.ecu` and `vnd.tier4.ota.release-key` are REQUIRED and identify the payload; the descriptor of the manifest in the image index carries the same two.
 
 A consumer from ota-image-libs 0.6.0 on that supports only file-based payloads MUST recognise the `artifactType` and refuse a partition-based payload rather than treat it as a rootfs.
@@ -50,6 +50,12 @@ Media type: `application/vnd.tier4.ota.partition-based-ota-image.config.v1+json`
 - **`firmware`** *[Firmware Entry](#firmware-entry)* — OPTIONAL. A firmware package for the platform's own firmware updater: the parts of the device no partition image reaches (the bootloader and the firmware beside it), updated across the same trial boot as the partitions. Under either delivery.
 - **`package`** *[OCI descriptor](https://github.com/opencontainers/image-spec/blob/main/descriptor.md)* — REQUIRED with `delivery: vendor-package`, MUST be absent with `direct`.
   Media type `application/vnd.tier4.ota.partition-based-ota-image.vendor-package.v1`, or `…vendor-package.v1+zstd` for one stored [compressed](#compressed-blobs); the OPTIONAL annotation `vnd.tier4.ota.partition-image.vendor-package.format` names the package format.
+- **`package_delta`** *[OCI descriptor](https://github.com/opencontainers/image-spec/blob/main/descriptor.md)* — OPTIONAL; only with `delivery: vendor-package`, and only beside `package`. Media type `application/vnd.tier4.ota.partition-based-ota-image.partition-delta.v1.tar`, as a partition's delta: a [block diff](#partition-delta) that reconstructs the package from bytes the device already holds, so that a campaign transfers the change instead of the whole package.
+  REQUIRED annotations: a partition delta's — `vnd.tier4.ota.partition-image.delta.algorithm`, `vnd.tier4.ota.partition-image.delta.source-digest`, `vnd.tier4.ota.partition-image.delta.source-size` — and `vnd.tier4.ota.partition-image.delta.source-role`: one of the payload's `partitions` names, the role of the partition whose first `source-size` bytes **on the slot the device is running from** are the source.
+  The running slot, because the platform's updater writes the other one from the package. A root mounted read-only still holds the bytes it was installed with; a partition that does not hash to `source-digest` belongs to a device that needs another payload.
+  **`package` still describes the package the platform's updater takes**, and the reconstruction is that package: for a `…vendor-package.v1+zstd` package its decoded bytes (`uncompressed.digest`, `uncompressed.size`), for a plain one its `digest` and `size`. The agent MUST verify the reconstruction against them before it hands anything to the updater. A payload with a `package_delta` ships only the delta: the package's bytes are not in the [blob storage](#blob-storage), and the manifest's `layers` lists the delta and not the package.
+  An agent that does not understand the delta's algorithm, or whose source partition does not hash to `source-digest`, MUST refuse the payload before writing or staging anything.
+  `package_delta` is known from ota-image-libs 0.11.0 on. A consumer that predates it ignores the field and looks for the package's blob, which the payload does not ship: it fails there, before the platform's updater is handed anything.
 - **`sys_config`** *[OCI descriptor](https://github.com/opencontainers/image-spec/blob/main/descriptor.md)* — OPTIONAL, a [sys config](sys_config.md).
   Informational for a partition-based payload, see [sys_config.md](sys_config.md).
 - **`labels`** *string-string map* — REQUIRED: `vnd.tier4.image.base-image`, `vnd.tier4.ota.image.blobs-count` and `vnd.tier4.ota.image.blobs-size` (the blobs of this payload); OPTIONAL `vnd.tier4.image.os`, `vnd.tier4.image.os.version`.
@@ -77,7 +83,7 @@ Media type: `application/vnd.tier4.ota.partition-based-ota-image.config.v1+json`
   An agent that does not understand the delta's algorithm, or whose partition does not hash to `source-digest`, MUST refuse the payload rather than write anything: a device at another version needs a payload built for it.
   A delta whose `source-digest` is the image's own digest is valid: it is the smallest statement that the device already holds these bytes, and is how a release ships a partition or data image it does not change (a firmware-only release, say, or a rootfs release whose model sets are unchanged).
   A delta reconstructs a **partition image**; the boot files tar takes none, because it is unpacked into a directory and nothing on the device is the byte stream a patch would apply to.
-- **`performed_by`** *string* — OPTIONAL, `agent` (default) or `package`. With `delivery: vendor-package` every `write` is `performed_by: package`. A `vendor-package` payload carries no `delta`: its own updater applies whatever delta the package contains.
+- **`performed_by`** *string* — OPTIONAL, `agent` (default) or `package`. With `delivery: vendor-package` every `write` is `performed_by: package`, and no partition carries a `delta`: the platform's updater applies the package whole. A payload that ships less than the package carries a [`package_delta`](#partition-image-config), which reconstructs the package itself.
 
 ### Data Image Entry
 
@@ -119,7 +125,8 @@ The blob is a **tar of two members, in this order**, so that it can be applied f
 - `literals.zst` — the literal runs, in target order, as one zstd stream compressed with long-range matching over a window of at most 128 MiB (`--long=27`), which a plain `zstd -d` accepts without a flag. The window is what shrinks them: the literals of a rebuild are largely compressed data, which a wider window finds repeated and a higher level does not.
 
 Applying it reads the source at the offsets the runs name, decodes the literals as a stream and writes the result straight to the partition, hashing on the way: the source is never copied, and memory is bounded by the decoder's window and the runs, which an image of many small changes makes many.
-The agent MUST check the ops against `source-size` and the image's size before writing, and MUST verify the reconstruction against `image`.
+A [package delta](#partition-image-config)'s result goes where the package would, as it is reconstructed: unpacked or staged for the platform's updater, hashed on the way.
+The agent MUST check the ops against `source-size` and the image's size (a package delta's: the package's) before writing, and MUST verify the reconstruction against `image` (`package`).
 
 Reference implementation: [`ota_image_tools/libs/block_diff.py`](../src/ota_image_tools/libs/block_diff.py).
 
@@ -217,6 +224,42 @@ With `delivery: vendor-package` the config carries `package` instead of images, 
     "size": 3221225472,
     "digest": "sha256:…",
     "annotations": { "vnd.tier4.ota.partition-image.vendor-package.format": "example-updater-package" }
+  },
+  "partitions": [
+    { "name": "rootfs", "action": "write", "performed_by": "package" },
+    { "name": "boot", "action": "write", "performed_by": "package" },
+    { "name": "scratch", "action": "mkfs", "performed_by": "package" },
+    { "name": "identity", "action": "keep" },
+    { "name": "optdata", "action": "keep" }
+  ]
+}
+```
+
+A payload that ships its package as a delta from the running slot's `rootfs` keeps `package` as the full payload has it and adds `package_delta`; `layers` lists the delta alone:
+
+```json
+{
+  "delivery": "vendor-package",
+  "package": {
+    "mediaType": "application/vnd.tier4.ota.partition-based-ota-image.vendor-package.v1+zstd",
+    "size": 1288490188,
+    "digest": "sha256:…",
+    "annotations": {
+      "vnd.tier4.ota.partition-image.vendor-package.format": "example-updater-package",
+      "vnd.tier4.ota.partition-image.uncompressed.digest": "sha256:…",
+      "vnd.tier4.ota.partition-image.uncompressed.size": 3221225472
+    }
+  },
+  "package_delta": {
+    "mediaType": "application/vnd.tier4.ota.partition-based-ota-image.partition-delta.v1.tar",
+    "size": 52428800,
+    "digest": "sha256:…",
+    "annotations": {
+      "vnd.tier4.ota.partition-image.delta.algorithm": "block-diff",
+      "vnd.tier4.ota.partition-image.delta.source-digest": "sha256:…",
+      "vnd.tier4.ota.partition-image.delta.source-size": 2147483648,
+      "vnd.tier4.ota.partition-image.delta.source-role": "rootfs"
+    }
   },
   "partitions": [
     { "name": "rootfs", "action": "write", "performed_by": "package" },

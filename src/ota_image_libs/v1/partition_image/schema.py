@@ -44,6 +44,7 @@ from ota_image_libs.v1.annotation_keys import (
     OTA_IMAGE_BLOBS_SIZE,
     PARTITION_IMAGE_DELTA_ALGORITHM,
     PARTITION_IMAGE_DELTA_SOURCE_DIGEST,
+    PARTITION_IMAGE_DELTA_SOURCE_ROLE,
     PARTITION_IMAGE_DELTA_SOURCE_SIZE,
     PARTITION_IMAGE_FILESYSTEM,
     PARTITION_IMAGE_FIRMWARE_FORMAT,
@@ -207,6 +208,19 @@ class PartitionDeltaDescriptor(OCIDescriptor):
     annotations: Annotations = Field(...)
 
 
+class PackageDeltaDescriptor(OCIDescriptor):
+    """A block diff that reconstructs the vendor package from bytes the device holds:
+    the first `source_size` bytes of the partition of role `source_role` on the slot
+    it is running from, named by digest."""
+
+    class Annotations(PartitionDeltaDescriptor.Annotations):
+        source_role: str = Field(alias=PARTITION_IMAGE_DELTA_SOURCE_ROLE, min_length=1)
+
+    MediaType = MediaType[PARTITION_IMAGE_DELTA]
+
+    annotations: Annotations = Field(...)
+
+
 class VendorPackageDescriptor(_StoredAsIs, OCIDescriptor):
     """One opaque package the platform's own updater applies."""
 
@@ -297,6 +311,7 @@ PayloadBlobDescriptor = Union[
     PartitionImageBlobZstdDescriptor,
     BootFilesDescriptor,
     PartitionDeltaDescriptor,
+    PackageDeltaDescriptor,
     VendorPackageDescriptor,
     VendorPackageZstdDescriptor,
     DataImageBlobDescriptor,
@@ -511,9 +526,11 @@ def payload_descriptors(
     package: Union[VendorPackageDescriptor, VendorPackageZstdDescriptor, None],
     data_images: List[DataImageEntry] = (),  # type: ignore[assignment]
     firmware: Union[FirmwareEntry, None] = None,
+    package_delta: Union[PackageDeltaDescriptor, None] = None,
 ) -> List[PayloadBlobDescriptor]:
     """The blobs a payload ships: per partition the delta if it has one, else the
-    image; per data image the same; the firmware package; then the vendor package."""
+    image; per data image the same; the firmware package; then the vendor package's
+    delta if it has one, else the package."""
     _res: List[PayloadBlobDescriptor] = [
         _p.delta or _p.image  # type: ignore[misc]
         for _p in partitions
@@ -522,13 +539,19 @@ def payload_descriptors(
     _res.extend(_d.delta or _d.image for _d in data_images)
     if firmware is not None:
         _res.append(firmware.package)
-    if package is not None:
+    if package_delta is not None:
+        _res.append(package_delta)
+    elif package is not None:
         _res.append(package)
     return _res
 
 
 class PartitionImageConfig(MetaFileBase):
-    """Per-payload configuration of a partition-based OTA image payload."""
+    """Per-payload configuration of a partition-based OTA image payload.
+
+    With a `package_delta` the payload ships the delta in place of the vendor package;
+    `package` still describes the package, which is what the delta reconstructs.
+    """
 
     class Descriptor(MetaFileDescriptor["PartitionImageConfig"]):
         MediaType = MediaType[PARTITION_IMAGE_CONFIG_JSON]
@@ -558,6 +581,7 @@ class PartitionImageConfig(MetaFileBase):
     data_images: List[DataImageEntry] = Field(default_factory=list)
     firmware: Union[FirmwareEntry, None] = None
     package: Union[VendorPackageDescriptor, VendorPackageZstdDescriptor, None] = None
+    package_delta: Union[PackageDeltaDescriptor, None] = None
     sys_config: Union[SysConfig.Descriptor, None] = None
     labels: Annotations
 
@@ -598,6 +622,11 @@ class PartitionImageConfig(MetaFileBase):
         if self.delivery == DeliveryMode.direct:
             if self.package is not None:
                 raise ValueError("delivery 'direct' carries no vendor package")
+            if self.package_delta is not None:
+                raise ValueError(
+                    "delivery 'direct' carries no package delta; a partition's delta "
+                    "is the partition's own"
+                )
             for _p in self.partitions:
                 if _p.performed_by != ActionPerformer.agent:
                     raise ValueError(
@@ -616,6 +645,14 @@ class PartitionImageConfig(MetaFileBase):
                         f"delivery 'vendor-package': partition {_p.name!r} is "
                         "written by the package, not by the agent"
                     )
+            if self.package_delta is not None:
+                _role = self.package_delta.annotations.source_role
+                if _role not in _names:
+                    raise ValueError(
+                        f"the package delta's source role {_role!r} is not one of the "
+                        f"payload's partitions {_names}"
+                    )
+                _check_identity_delta("the package", self.package_delta, self.package)
         return self
 
     def partition(self, name: str) -> Union[PartitionEntry, None]:
@@ -638,7 +675,11 @@ class PartitionImageConfig(MetaFileBase):
     def payload_descriptors(self) -> List[PayloadBlobDescriptor]:
         """Every blob this payload ships, in order: the manifest's `layers`."""
         return payload_descriptors(
-            self.partitions, self.package, self.data_images, self.firmware
+            self.partitions,
+            self.package,
+            self.data_images,
+            self.firmware,
+            self.package_delta,
         )
 
 
