@@ -46,7 +46,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Run pytest with coverage
         run: |
           mkdir -p test_result
@@ -55,7 +55,7 @@ jobs:
           uv run coverage xml -o test_result/coverage.xml
       - name: SonarCloud Scan
         if: matrix.python-version == '3.13'
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         # best-effort: a missing or invalid SONAR_TOKEN must not fail CI
         continue-on-error: true
         env:
