@@ -219,7 +219,10 @@ def _package(tmp_path: Path) -> tuple[Path, bytes, Path]:
     patch = tmp_path / "package.delta"
     with open(patch, "wb") as out:
         block_diff.encode(
-            _blob(tmp_path, "source.img", source), io.BytesIO(package), out
+            _blob(tmp_path, "source.img", source),
+            io.BytesIO(package),
+            out,
+            resync=True,
         )
     return src_file, package, patch
 
@@ -261,6 +264,23 @@ def test_a_reconstruction_that_is_not_the_package_fails_the_read_that_ends_it(
         with _reconstructed(patch, src_file, package, target_digest=HASH) as stream:
             while stream.read(4096):
                 pass
+
+
+@pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")
+def test_a_reconstruction_that_is_not_the_package_fails_however_its_reads_are_handled(
+    tmp_path,
+):
+    """A consumer that goes on after the read that ends the stream raised still leaves
+    the block with the verdict."""
+    src_file, package, patch = _package(tmp_path)
+    with pytest.raises(PartitionDeployError, match="its descriptor says"):
+        with _reconstructed(patch, src_file, package, target_digest=HASH) as stream:
+            while True:
+                try:
+                    if not stream.read(4096):
+                        break
+                except PartitionDeployError:
+                    continue
 
 
 @pytest.mark.skipif(not can_apply_delta(), reason="zstd is not installed")

@@ -244,7 +244,7 @@ SHIFTED_TARGET = (
 def test_a_source_off_the_targets_grid_is_found_block_by_block(tmp_path):
     """The source's first block is found 2560 bytes in; from there the target is read
     on the source's grid, so the changed block is one block of literal bytes."""
-    delta, stats = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    delta, stats = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=True)
     assert [op.to_json() for op in _ops_of(delta).ops] == [
         [LITERAL, 2560],
         [COPY, 5 * BS, 0],
@@ -259,13 +259,15 @@ def test_a_source_off_the_targets_grid_is_found_block_by_block(tmp_path):
 
 @zstd_needed
 def test_a_source_off_the_targets_grid_is_reconstructed(tmp_path):
-    delta, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    delta, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=True)
     assert _apply(tmp_path, delta, SHIFTED_SOURCE, SHIFTED_TARGET) == SHIFTED_TARGET
 
 
 def test_a_stream_and_a_file_give_the_same_delta(tmp_path):
-    from_file, _ = _encode(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
-    from_stream, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    from_file, _ = _encode(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=True)
+    from_stream, _ = _encode_stream(
+        tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=True
+    )
     assert from_file == from_stream
 
 
@@ -289,6 +291,14 @@ def test_the_target_is_first_read_once_the_source_is_indexed(tmp_path, monkeypat
     source.write_bytes(SHIFTED_SOURCE)
     stats = block_diff.encode(source, Target(SHIFTED_TARGET), io.BytesIO())
     assert stats.target_digest == _sha(SHIFTED_TARGET)
+
+
+def test_the_encoder_stays_on_the_grid_unless_asked(tmp_path):
+    """A delta an older consumer may be given (a partition's, a data image's) is
+    encoded on the grid unless the caller asks for `resync`."""
+    default, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET)
+    on_grid, _ = _encode_stream(tmp_path, SHIFTED_SOURCE, SHIFTED_TARGET, resync=False)
+    assert default == on_grid
 
 
 def test_without_resync_every_run_stays_on_the_grid(tmp_path):
@@ -319,7 +329,7 @@ def test_an_image_inside_a_streamed_archive_is_found_and_reconstructed(tmp_path)
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         assert tar.getmember("rootfs.img").offset_data % BS == 2048
 
-    delta, stats = _encode_stream(tmp_path, source, archive)
+    delta, stats = _encode_stream(tmp_path, source, archive, resync=True)
     ops = _ops_of(delta).ops
     assert all(op.source_offset % BS == 0 for op in ops if op.kind == COPY)
     assert stats.copied + stats.zero >= len(image) - 2 * BS
@@ -333,7 +343,7 @@ def test_a_source_block_across_two_changed_blocks_moves_the_grid(tmp_path):
     and the grid moves back at the next block that matches on it."""
     source = _image(1, 2)
     target = _junk(3584) + _block(1) + _junk(512, 1) + _block(2)
-    delta, _ = _encode_stream(tmp_path, source, target)
+    delta, _ = _encode_stream(tmp_path, source, target, resync=True)
     assert [op.to_json() for op in _ops_of(delta).ops] == [
         [LITERAL, 3584],
         [COPY, BS, 0],
@@ -342,12 +352,43 @@ def test_a_source_block_across_two_changed_blocks_moves_the_grid(tmp_path):
     ]
 
 
+def test_a_block_on_the_grid_wins_over_one_off_it(tmp_path):
+    """Where the next block on the grid matches, the stretch ends there, even when a
+    window off the grid inside the stretch is a block of the source: the delta is the
+    one the grid gives."""
+    b2 = _block(2)
+    lead = _junk(3584, 7) + b2[:512]
+    source = lead + b2
+    target = _junk(512, 1) + lead[:3584] + b2
+    delta, _ = _encode_stream(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, BS],
+        [COPY, BS, BS],
+    ]
+    on_grid, _ = _encode_stream(tmp_path, source, target, resync=False)
+    assert delta == on_grid
+
+
+def test_after_a_block_off_the_grid_the_target_is_read_on_the_new_grid(tmp_path):
+    """Once the source is found 512 bytes in, the blocks after it are looked up at the
+    same offset on that grid first: one copy of the whole source, not a copy per
+    block found anywhere."""
+    a, b, c = _block(1), _block(2), _block(3)
+    source = a + b + a + c
+    target = _junk(512, 1) + source
+    delta, _ = _encode_stream(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, 512],
+        [COPY, 4 * BS, 0],
+    ]
+
+
 def test_a_zero_window_does_not_move_the_grid(tmp_path):
     """Zeros say nothing about where the source lies: two changed blocks whose 4 KiB
     across are zeros stay two literal blocks, as before."""
     source = _image(1, 2)
     target = _junk(2048) + bytes(4096) + _junk(2048, 1) + _block(2)
-    delta, _ = _encode_stream(tmp_path, source, target)
+    delta, _ = _encode_stream(tmp_path, source, target, resync=True)
     assert [op.to_json() for op in _ops_of(delta).ops] == [
         [LITERAL, 2 * BS],
         [COPY, BS, BS],
@@ -413,7 +454,7 @@ def test_a_target_on_its_sources_grid_encodes_as_before(tmp_path):
             )
         source = b"".join(src_blocks) + rng.randbytes(rng.choice([0, 0, 100]))
         target = b"".join(tgt_blocks) + rng.randbytes(rng.choice([0, 0, 1000]))
-        delta, _ = _encode(tmp_path, source, target, level=3)
+        delta, _ = _encode(tmp_path, source, target, level=3, resync=True)
         assert [op.to_json() for op in _ops_of(delta).ops] == _grid_runs(source, target)
         on_grid, _ = _encode(tmp_path, source, target, level=3, resync=False)
         assert delta == on_grid
@@ -433,7 +474,7 @@ def test_a_long_literal_stretch_is_held_a_few_blocks_at_a_time(tmp_path, monkeyp
     monkeypatch.setattr(block_diff._ReadAhead, "reach", recording)
     source = _image(*range(1, 17))
     target = _junk(64 * BS + 1536) + source + _junk(64 * BS, 1)
-    delta, stats = _encode_stream(tmp_path, source, target)
+    delta, stats = _encode_stream(tmp_path, source, target, resync=True)
     assert max(held) <= 3 * BS
     assert stats.copied == len(source)
     assert [op.kind for op in _ops_of(delta).ops] == [LITERAL, COPY, LITERAL]
@@ -446,7 +487,7 @@ def test_ops_json_of_a_target_that_shifts_at_every_block_is_within_the_bound(
     the most runs the encoder writes."""
     source = _image(*range(1, 65))
     target = b"".join(_junk(512, n) + source[n * BS : (n + 1) * BS] for n in range(64))
-    delta, stats = _encode_stream(tmp_path, source, target)
+    delta, stats = _encode_stream(tmp_path, source, target, resync=True)
     assert stats.runs == 128 and stats.copied == len(source)
     with open_delta(io.BytesIO(delta), target_size=len(target)) as d:
         assert d.ops.ops[:2] == [Op(LITERAL, 512), Op(COPY, BS, 0)]
@@ -562,6 +603,7 @@ def test_ops_json_of_two_runs_per_block_is_within_the_bound():
     runs = [Op(LITERAL, 1), Op(COPY, BS, 0)] * (blocks - 1) + [Op(LITERAL, BS - 7)]
     ops = Ops(BS, blocks * BS, BS, runs).to_json()
     limit = block_diff.ops_json_limit(blocks * BS)
+    assert limit == 4096 + 128 * blocks  # the bound the spec states
     assert len(ops) < limit
     padded = ops + b" " * (limit - len(ops))
     delta = _tar([(OPS_MEMBER, padded), (LITERALS_MEMBER, b"")])

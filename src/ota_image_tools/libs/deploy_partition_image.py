@@ -16,10 +16,11 @@
 The counterpart of `deploy_image`: streams partition images (raw, zstd-compressed or
 reconstructed from a block diff) onto devices, hashing on the way, and checks the
 result; gives a block diff's target as a checked stream where it does not go to a
-device (a vendor package reconstructed for the platform's updater). Shared by the USB installer, the flash helper and the update agent, so it takes
-plain values (a size, a hex digest, a root hash) rather than descriptor types, and uses
-the standard library plus the `zstd` and `veritysetup` binaries: the installer vendors
-this package without the `zstandard` module.
+device (a vendor package reconstructed for the platform's updater). Shared by the USB
+installer, the flash helper and the update agent, so it takes plain values (a size, a
+hex digest, a root hash) rather than descriptor types, and uses the standard library
+plus the `zstd` and `veritysetup` binaries: the installer vendors this package without
+the `zstandard` module.
 """
 
 from __future__ import annotations
@@ -176,17 +177,24 @@ def write_image(
     return written
 
 
-def source_digest(dev: Path, size: int) -> str:
+def source_digest(
+    dev: Path, size: int, *, progress: Callable[[int], None] | None = None
+) -> str:
     """The sha256 of the first `size` bytes of `dev`: what a delta says it applies to.
 
     A committed slot holds the image it was written from, byte for byte, so no copy of
-    the previous payload has to be kept.
+    the previous payload has to be kept. `progress` gets the bytes read so far, for a
+    caller that has to show it is alive while a large partition is read.
     """
     hasher = hashlib.sha256()
+    done = 0
     try:
         with open(dev, "rb") as f:
             for chunk in chunks(f, size, str(dev)):
                 hasher.update(chunk)
+                if progress is not None:
+                    done += len(chunk)
+                    progress(done)
     except OSError as e:
         raise PartitionDeployError(f"cannot read {dev}: {e}") from e
     return hasher.hexdigest()
@@ -364,7 +372,9 @@ def write_compressed_image(
 
 class _Reconstructed(io.RawIOBase):
     """A reconstruction as its consumer reads it: counted, hashed when there is a digest
-    to check it against, and checked by the read that completes it."""
+    to check it against, and checked by the read that completes it. A failed check is
+    kept, so that leaving `reconstructed()` fails too for a consumer that went on after
+    the read raised."""
 
     def __init__(self, src: ByteSource, size: int, digest: str | None) -> None:
         super().__init__()
@@ -373,6 +383,7 @@ class _Reconstructed(io.RawIOBase):
         self._want = _hex(digest) if digest is not None else None
         self._hasher = hashlib.sha256()
         self.read_bytes = 0
+        self.mismatch: str | None = None
 
     def readable(self) -> bool:
         return True
@@ -385,10 +396,11 @@ class _Reconstructed(io.RawIOBase):
             if data and self.read_bytes == self._size:
                 got = self._hasher.hexdigest()
                 if got != self._want:
-                    raise PartitionDeployError(
+                    self.mismatch = (
                         f"the reconstruction hashes to {got[:12]}…, not the "
                         f"{self._want[:12]}… its descriptor says"
                     )
+                    raise PartitionDeployError(self.mismatch)
         return data
 
     def readinto(self, buffer, /) -> int:
@@ -412,13 +424,17 @@ def reconstructed(
     """The target of a block diff as a stream, reconstructed run by run from the bytes
     on `source_dev`, read in place, and the delta's literals, decoded on the way.
 
-    Unless `source_verified`, the source is hashed first; the runs are checked against
-    the sizes before the first byte is given out. The stream yields `target_size` bytes
-    in pieces, then `b""`; with `target_digest` (sha256, `sha256:<hex>` or hex) the read
-    that completes them fails if they do not hash to it. Leaving the block without an
-    error is the verdict: it fails when the stream was not read to its end, or when
-    the delta carries literal bytes its runs do not use. Nothing read is to be acted on
-    before then.
+    Unless `source_verified`, the source is hashed first, and a source that does not
+    hash to `source_digest_hex` is refused before a byte is given out. A caller that
+    checks the result against the target's digest (`target_digest` here, or its own
+    hash of what it reads) may skip that pass: a source at another version cannot give
+    the target's digest. The runs are checked against the sizes before the first byte
+    is given out. The stream yields `target_size` bytes in pieces, then `b""`; with
+    `target_digest` (sha256, `sha256:<hex>` or hex) the read that completes them fails
+    if they do not hash to it. Leaving the block without an error is the verdict: it
+    fails when the stream was not read to its end, when it did not hash to
+    `target_digest`, or when the delta carries literal bytes its runs do not use.
+    Nothing read is to be acted on before then.
     """
     if not can_apply_delta():
         raise PartitionDeployError(
@@ -456,6 +472,8 @@ def reconstructed(
                         target_digest,
                     )
                     yield cast(BinaryIO, stream)
+                    if stream.mismatch is not None:
+                        raise PartitionDeployError(stream.mismatch)
                     if stream.read_bytes != target_size:
                         raise PartitionDeployError(
                             f"{stream.read_bytes} of the reconstruction's {target_size} "

@@ -277,7 +277,7 @@ def encode(
     out: BinaryIO,
     *,
     level: int = 19,
-    resync: bool = True,
+    resync: bool = False,
 ) -> Stats:
     """Write the delta that turns `source` into `target` onto `out`.
 
@@ -287,18 +287,19 @@ def encode(
 
     Every block of the target is looked up among the blocks of the source: at the same
     offset first, so that an unchanged region is one long copy, then anywhere. A block
-    found nowhere starts a literal stretch, and the encoder looks for where the target
-    meets the source again: block by block on the grid it is on, and in between, in
-    steps of `RESYNC_STEP` bytes, for a whole block of the source. One found off the
-    grid moves the grid there, so that a target holding the source at an offset that
-    is not a multiple of the block size is found block by block too.
+    found nowhere starts a literal stretch, which runs block by block on the target's
+    grid until the target meets the source again: every run is then whole blocks, as
+    a consumer before ota-image-libs 0.11.0 requires. Partition images, which share
+    their source's grid, are encoded so.
 
-    A block on the grid wins over one off it, and only a source block moves the grid:
-    a zero window says nothing about where the source lies. A target on its source's
-    grid (a partition image against a partition image) thus encodes as it did before
-    literal runs could be of any length, unless the 4 KiB across two changed blocks of
-    it is a block of the source. `resync=False` never leaves the grid: every run is
-    whole blocks, as a consumer before ota-image-libs 0.11.0 requires.
+    With `resync`, a literal stretch is also searched in between, in steps of
+    `RESYNC_STEP` bytes, for a whole block of the source. One found off the grid moves
+    the grid there, so that a target holding the source at an offset that is not a
+    multiple of the block size (a partition image inside an archive) is found block by
+    block too. A block on the grid wins over one off it, and only a source block moves
+    the grid: a zero window says nothing about where the source lies. Its literal runs
+    may be of any length, which only a consumer from 0.11.0 on reads: a delta that an
+    older consumer may be given is encoded without it.
     """
     with contextlib.ExitStack() as stack:
         if isinstance(target, (str, os.PathLike)):
