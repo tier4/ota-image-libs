@@ -62,6 +62,7 @@ PARTITION_IMAGE_DELTA_SOURCE_DIGEST = (
     "vnd.tier4.ota.partition-image.delta.source-digest"
 )
 PARTITION_IMAGE_DELTA_SOURCE_SIZE = "vnd.tier4.ota.partition-image.delta.source-size"
+PARTITION_IMAGE_DELTA_SOURCE_ROLE = "vnd.tier4.ota.partition-image.delta.source-role"
 PARTITION_IMAGE_VENDOR_PACKAGE_FORMAT = (
     "vnd.tier4.ota.partition-image.vendor-package.format"
 )

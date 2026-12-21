@@ -91,7 +91,7 @@ Used by the CLI commands and by other tools (the USB installer, the flash helper
 
 - **`deploy_image.py`** — Deploys a file-based payload into a rootfs directory.
 - **`deploy_overlay.py`** — Lays an overlay over a deployed base tree (`deploy-image --overlay-image`), as a device applies it.
-- **`deploy_partition_image.py`** — Writes a partition-based payload onto block devices: streams an image (raw or `+zstd`) to a partition hashing on the way, applies a block-diff delta, checks dm-verity. Standard library only, plus the `zstd` and `veritysetup` binaries, so that a consumer without the `zstandard` module can use it.
+- **`deploy_partition_image.py`** — Writes a partition-based payload onto block devices: streams an image (raw or `+zstd`) to a partition hashing on the way, applies a block-diff delta (or gives its target as a checked stream: `reconstructed`), checks dm-verity. Standard library only, plus the `zstd` and `veritysetup` binaries, so that a consumer without the `zstandard` module can use it.
 - **`block_diff.py`** — The partition delta format: encoder (needs `zstandard`), reader and reconstruction (standard library).
 - **`bootimg.py`** — Packs and reads the Android boot image (version 0) an L4T kernel partition holds, the kernel command line in its 512-byte field. Standard library only.
 

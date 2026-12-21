@@ -141,15 +141,19 @@ Annotations on the blob descriptors of a [partition-based payload](partition_ima
 
 - **`vnd.tier4.ota.partition-image.delta.algorithm`** *string*
 
-  REQUIRED on a partition delta blob. How to apply it; `block-diff` is the one defined (see [Partition Delta](partition_image.md#partition-delta)).
+  REQUIRED on a partition delta blob (a partition's, a data image's or a vendor package's delta). How to apply it; `block-diff` is the one defined (see [Partition Delta](partition_image.md#partition-delta)).
 
 - **`vnd.tier4.ota.partition-image.delta.source-digest`** *string*
 
-  REQUIRED on a partition delta blob. The `sha256:…` digest of the bytes the delta applies to: on the device, the first `source-size` bytes of the committed slot's partition.
+  REQUIRED on a partition delta blob. The `sha256:…` digest of the bytes the delta applies to: on the device, the first `source-size` bytes of the committed slot's partition, or for a vendor package's delta of the `source-role` partition on the slot the device is running from.
 
 - **`vnd.tier4.ota.partition-image.delta.source-size`** *int*
 
   REQUIRED on a partition delta blob. How many bytes of the source the delta applies to.
+
+- **`vnd.tier4.ota.partition-image.delta.source-role`** *string*
+
+  REQUIRED on a vendor package's delta (`package_delta`, see [Partition Image Config](partition_image.md#partition-image-config)). The role of the partition, on the slot the device is running from, whose first `source-size` bytes are the delta's source: one of the payload's partition names.
 
 ## Overlay Annotations
 

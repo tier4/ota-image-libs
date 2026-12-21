@@ -32,6 +32,7 @@ from ota_image_libs.v1.annotation_keys import (
     OTA_RELEASE_KEY,
     PARTITION_IMAGE_DELTA_ALGORITHM,
     PARTITION_IMAGE_DELTA_SOURCE_DIGEST,
+    PARTITION_IMAGE_DELTA_SOURCE_ROLE,
     PARTITION_IMAGE_DELTA_SOURCE_SIZE,
     PARTITION_IMAGE_FILESYSTEM,
     PARTITION_IMAGE_FIRMWARE_FORMAT,
@@ -77,6 +78,7 @@ from ota_image_libs.v1.partition_image.schema import (
     DeliveryMode,
     FirmwareEntry,
     FirmwarePackageDescriptor,
+    PackageDeltaDescriptor,
     PartitionAction,
     PartitionDeltaDescriptor,
     PartitionEntry,
@@ -344,6 +346,213 @@ class TestPartitionDelta:
         payload = delta_descriptor(resource_dir).model_dump(mode="json", by_alias=True)
         assert payload["mediaType"] == PARTITION_IMAGE_DELTA
         assert payload["annotations"][PARTITION_IMAGE_DELTA_SOURCE_SIZE] == 4096
+
+
+def package_delta_descriptor(
+    resource_dir: Path, *, role: str = "rootfs", **annotations
+) -> PackageDeltaDescriptor:
+    blob = tmp_file(resource_dir.parents[1], "package.delta", b"a package delta")
+    return PackageDeltaDescriptor.add_file_to_resource_dir(
+        blob,
+        resource_dir,
+        annotations={
+            PARTITION_IMAGE_DELTA_ALGORITHM: DELTA_ALGORITHM_BLOCK_DIFF,
+            PARTITION_IMAGE_DELTA_SOURCE_DIGEST: "sha256:" + "cd" * 32,
+            PARTITION_IMAGE_DELTA_SOURCE_SIZE: 8192,
+            PARTITION_IMAGE_DELTA_SOURCE_ROLE: role,
+            **annotations,
+        },
+    )
+
+
+PACKAGE_BYTES = b"p" * 8192
+
+
+def zstd_package(resource_dir: Path) -> VendorPackageZstdDescriptor:
+    return VendorPackageZstdDescriptor.add_file_to_resource_dir(
+        tmp_file(resource_dir.parents[1], "package.bin", PACKAGE_BYTES),
+        resource_dir,
+        annotations={
+            PARTITION_IMAGE_UNCOMPRESSED_DIGEST: f"sha256:{sha256(PACKAGE_BYTES).hexdigest()}",
+            PARTITION_IMAGE_UNCOMPRESSED_SIZE: len(PACKAGE_BYTES),
+        },
+    )
+
+
+def vendor_config(package, package_delta=None, **overrides) -> PartitionImageConfig:
+    _kw = dict(
+        architecture="aarch64",
+        image_version="1.1.0",
+        delivery=DeliveryMode.vendor_package,
+        package=package,
+        package_delta=package_delta,
+        partitions=[
+            PartitionEntry(
+                name="rootfs",
+                action=PartitionAction.write,
+                performed_by=ActionPerformer.package,
+            ),
+            PartitionEntry(name="identity", action=PartitionAction.keep),
+        ],
+        labels=PartitionImageConfig.Annotations.model_validate(
+            {
+                SYS_IMAGE_BASE_IMAGE: "vendor-base",
+                OTA_IMAGE_BLOBS_COUNT: 1,
+                OTA_IMAGE_BLOBS_SIZE: (package_delta or package).size,
+            }
+        ),
+    )
+    _kw.update(overrides)
+    return PartitionImageConfig(**_kw)
+
+
+class TestPackageDelta:
+    """A vendor-package payload may ship a block diff in place of its package: the
+    device reconstructs the package from the partition it is running from."""
+
+    def test_the_delta_says_what_it_applies_to_without_parsing_strings(
+        self, resource_dir
+    ):
+        config = vendor_config(
+            zstd_package(resource_dir), package_delta_descriptor(resource_dir)
+        )
+        parsed = PartitionImageConfig.parse_metafile(config.export_metafile())
+        assert parsed == config
+        delta = parsed.package_delta
+        assert isinstance(delta, PackageDeltaDescriptor)
+        assert delta.mediaType == PARTITION_IMAGE_DELTA
+        assert delta.annotations.algorithm == DELTA_ALGORITHM_BLOCK_DIFF
+        assert delta.annotations.source_role == "rootfs"
+        assert delta.annotations.source_digest == "sha256:" + "cd" * 32
+        assert delta.annotations.source_size == 8192
+        raw = json.loads(config.export_metafile())
+        assert raw["package_delta"]["annotations"][
+            PARTITION_IMAGE_DELTA_SOURCE_ROLE
+        ] == ("rootfs")
+
+    @pytest.mark.parametrize("compressed", [True, False])
+    def test_the_reconstruction_is_the_package_as_the_updater_takes_it(
+        self, resource_dir, compressed
+    ):
+        """Decoded for a compressed package, as stored for a plain one: what the
+        agent checks the reconstruction against before the updater sees it."""
+        if compressed:
+            package = zstd_package(resource_dir)
+        else:
+            package = VendorPackageDescriptor.add_contents_to_resource_dir(
+                PACKAGE_BYTES, resource_dir
+            )
+        config = vendor_config(package, package_delta_descriptor(resource_dir))
+        assert config.package is not None
+        assert config.package.image_digest == (
+            f"sha256:{sha256(PACKAGE_BYTES).hexdigest()}"
+        )
+        assert config.package.image_size == len(PACKAGE_BYTES)
+
+    def test_the_payload_ships_the_delta_and_not_the_package(self, resource_dir):
+        package = zstd_package(resource_dir)
+        delta = package_delta_descriptor(resource_dir)
+        firmware = FirmwareEntry(
+            name="bsp",
+            version="1",
+            format="example",
+            package=FirmwarePackageDescriptor.add_contents_to_resource_dir(
+                b"fw",
+                resource_dir,
+                annotations={PARTITION_IMAGE_FIRMWARE_FORMAT: "example"},
+            ),
+        )
+        config = vendor_config(package, delta, firmware=firmware)
+        assert config.payload_descriptors == [firmware.package, delta]
+        assert vendor_config(package).payload_descriptors == [package]
+
+    def test_the_manifest_lists_the_delta_with_its_role(self, resource_dir):
+        package = zstd_package(resource_dir)
+        config = vendor_config(package, package_delta_descriptor(resource_dir))
+        manifest = PartitionImageManifest(
+            config=PartitionImageConfig.Descriptor.export_metafile_to_resource_dir(
+                config, resource_dir
+            ),
+            layers=config.payload_descriptors,
+            annotations=PartitionImageManifest.Annotations.model_validate(
+                MANIFEST_ANNOTATIONS
+            ),
+        )
+        parsed = PartitionImageManifest.parse_metafile(manifest.export_metafile())
+        assert parsed.layers == [config.package_delta]
+        assert isinstance(parsed.layers[0], PackageDeltaDescriptor)
+        assert parsed.layers[0].annotations.source_role == "rootfs"
+
+    def test_a_direct_payload_carries_no_package_delta(self, resource_dir):
+        rootfs_descriptor, boot_descriptor = make_blobs(resource_dir)
+        config = direct_config(rootfs_descriptor, boot_descriptor)
+        with pytest.raises(ValidationError, match="carries no package delta"):
+            PartitionImageConfig(
+                **dict(config, package_delta=package_delta_descriptor(resource_dir))
+            )
+
+    def test_a_package_delta_needs_the_package_it_reconstructs(self, resource_dir):
+        """`package` is what the agent checks the reconstruction against."""
+        with pytest.raises(ValidationError, match="needs the package"):
+            vendor_config(None, package_delta_descriptor(resource_dir))
+
+    @pytest.mark.parametrize("role", ["boot", "data", "rootfs_a"])
+    def test_the_source_role_is_one_of_the_payloads_partitions(
+        self, resource_dir, role
+    ):
+        """A role the config does not name is not part of the contract: the agent
+        could resolve it to nothing, or to the wrong partition."""
+        with pytest.raises(ValidationError, match=f"source role {role!r} is not one"):
+            vendor_config(
+                zstd_package(resource_dir),
+                package_delta_descriptor(resource_dir, role=role),
+            )
+
+    @pytest.mark.parametrize(
+        "missing",
+        [
+            PARTITION_IMAGE_DELTA_ALGORITHM,
+            PARTITION_IMAGE_DELTA_SOURCE_DIGEST,
+            PARTITION_IMAGE_DELTA_SOURCE_SIZE,
+            PARTITION_IMAGE_DELTA_SOURCE_ROLE,
+        ],
+    )
+    def test_the_source_and_the_algorithm_are_required(self, resource_dir, missing):
+        payload = package_delta_descriptor(resource_dir).model_dump(
+            mode="json", by_alias=True
+        )
+        del payload["annotations"][missing]
+        with pytest.raises(ValidationError):
+            PackageDeltaDescriptor.model_validate(payload)
+        config = json.loads(
+            vendor_config(
+                zstd_package(resource_dir), package_delta_descriptor(resource_dir)
+            ).export_metafile()
+        )
+        del config["package_delta"]["annotations"][missing]
+        with pytest.raises(ValidationError):
+            PartitionImageConfig.parse_metafile(json.dumps(config))
+
+    def test_an_identity_delta_must_name_the_packages_own_size(self, resource_dir):
+        package = zstd_package(resource_dir)
+        with pytest.raises(ValidationError, match="source is the image itself"):
+            vendor_config(
+                package,
+                package_delta_descriptor(
+                    resource_dir,
+                    **{
+                        PARTITION_IMAGE_DELTA_SOURCE_DIGEST: package.image_digest,
+                        PARTITION_IMAGE_DELTA_SOURCE_SIZE: package.image_size + 1,
+                    },
+                ),
+            )
+
+    def test_a_config_without_it_parses_as_before(self, resource_dir):
+        raw = json.loads(vendor_config(zstd_package(resource_dir)).export_metafile())
+        raw.pop("package_delta", None)
+        assert (
+            PartitionImageConfig.parse_metafile(json.dumps(raw)).package_delta is None
+        )
 
 
 class TestCompressedBlobs:
