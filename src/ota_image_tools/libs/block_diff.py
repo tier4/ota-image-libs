@@ -32,9 +32,11 @@ import contextlib
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import tarfile
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -65,8 +67,15 @@ COPY = "c"
 LITERAL = "l"
 ZERO = "z"
 
-_READ_SIZE = 64 * 1024 * 1024
+# A read of this size is made into memory the allocator hands back each time; one of
+# tens of megabytes is mapped anew at every read, which costs more than the read does.
+_READ_SIZE = 4 * 1024 * 1024
 _HASH_SIZE = 16
+# What one process hashes of the source at a time: a source of fewer than two is
+# hashed where it is, since a process takes longer to start than that takes.
+_INDEX_SPAN = 256 * 1024 * 1024
+# The most blocks of the target compared with the source's in one piece.
+_SAME_BLOCKS = 1024
 
 # What one run may take in `ops.json` as the encoder writes it, `["c",<length>,<offset>],`
 # with both numbers at most 20 digits, and the object around the runs: the bound
@@ -240,19 +249,79 @@ class Stats:
     runs: int
 
 
-def _blocks(path: Path, block_size: int) -> Iterator[bytes]:
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(_READ_SIZE)
-            if not chunk:
-                return
-            view = memoryview(chunk)
-            for i in range(0, len(chunk), block_size):
-                yield view[i : i + block_size].tobytes()
-
-
 def _hash(block: bytes) -> bytes:
     return hashlib.blake2b(block, digest_size=_HASH_SIZE).digest()
+
+
+def _hashes(chunk: bytes) -> bytes:
+    """The hash of each block of `chunk`, one after the other: of what is left where
+    it ends within a block, too."""
+    view = memoryview(chunk)
+    return b"".join(
+        [
+            hashlib.blake2b(view[i : i + BLOCK_SIZE], digest_size=_HASH_SIZE).digest()
+            for i in range(0, len(chunk), BLOCK_SIZE)
+        ]
+    )
+
+
+def _range_hashes(path: str, start: int, end: int) -> bytes:
+    """`_hashes` of the file's bytes from `start`, a block boundary, to `end`."""
+    parts = []
+    with open(path, "rb") as f:
+        f.seek(start)
+        while start < end:
+            chunk = f.read(min(_READ_SIZE, end - start))
+            if not chunk:
+                break
+            parts.append(_hashes(chunk))
+            start += len(chunk)
+    return b"".join(parts)
+
+
+def _index(path: Path, workers: int) -> Tuple[bytes, int, str]:
+    """The hash of every block of the file, its size and its hex sha256.
+
+    With `workers` above 1 the blocks are hashed by that many processes, each a part
+    of the file, while this one takes the sha256: the hashes are the same ones, in
+    the same order.
+    """
+    sha = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        end = f.seek(0, os.SEEK_END)
+        f.seek(0)
+        spans = range(0, end, _INDEX_SPAN)
+        workers = min(workers, len(spans))
+        if workers < 2:
+            parts = []
+            while chunk := f.read(_READ_SIZE):
+                sha.update(chunk)
+                parts.append(_hashes(chunk))
+                size += len(chunk)
+            return b"".join(parts), size, sha.hexdigest()
+        # Started anew, not forked: the caller may hold threads and locks.
+        with ProcessPoolExecutor(
+            workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            ranges = [
+                pool.submit(
+                    _range_hashes, os.fspath(path), at, min(at + _INDEX_SPAN, end)
+                )
+                for at in spans
+            ]
+            try:
+                while chunk := f.read(_READ_SIZE):
+                    sha.update(chunk)
+                    size += len(chunk)
+                hashes = b"".join([r.result() for r in ranges])
+            except BaseException:
+                for r in ranges:
+                    r.cancel()
+                raise
+    if len(hashes) != -(-size // BLOCK_SIZE) * _HASH_SIZE:
+        raise RuntimeError(f"{path} changed while it was read")
+    return hashes, size, sha.hexdigest()
 
 
 def compressor(level: int) -> zstandard.ZstdCompressor:
@@ -278,6 +347,7 @@ def encode(
     *,
     level: int = 19,
     resync: bool = False,
+    workers: int = 1,
 ) -> Stats:
     """Write the delta that turns `source` into `target` onto `out`.
 
@@ -286,7 +356,9 @@ def encode(
     holds the source's block hashes, the runs and a read buffer, never the target.
 
     Every block of the target is looked up among the blocks of the source: at the same
-    offset first, so that an unchanged region is one long copy, then anywhere. A block
+    offset first, so that an unchanged region is one long copy, then anywhere. The same
+    offset is looked at in the source itself, read again where it lies, many blocks at
+    once; only a block that is not there is hashed, to be found anywhere. A block
     found nowhere starts a literal stretch, which runs block by block on the target's
     grid until the target meets the source again: every run is then whole blocks, as
     a consumer before ota-image-libs 0.11.0 requires. Partition images, which share
@@ -300,6 +372,11 @@ def encode(
     the grid: a zero window says nothing about where the source lies. Its literal runs
     may be of any length, which only a consumer from 0.11.0 on reads: a delta that an
     older consumer may be given is encoded without it.
+
+    With `workers` above 1, the blocks of a large source are hashed by that many
+    processes: the delta is the same, byte for byte. They are started with the spawn
+    method, which imports the caller's main module again: it must be one that can be
+    imported without running the program (`if __name__ == "__main__":`).
     """
     with contextlib.ExitStack() as stack:
         if isinstance(target, (str, os.PathLike)):
@@ -308,7 +385,8 @@ def encode(
             target = stack.enter_context(open(target, "rb"))
         # The source is indexed before the target's first byte is asked for: a target
         # streamed as it downloads is not kept waiting while the index is built.
-        src = _SourceBlocks(source)
+        src = _SourceBlocks(source, workers)
+        stack.callback(src.close)
         tgt = _ReadAhead(target)
         if tgt.reach(BLOCK_SIZE, 0) == 0:
             raise ValueError("the target is empty")
@@ -329,6 +407,12 @@ def encode(
         with compressor(level).stream_writer(literals, closefd=False) as writer:
             pos = 0
             while tgt.reach(pos + BLOCK_SIZE, pos) > pos:
+                same = src.same(tgt, pos)
+                if same:
+                    for run in src.runs(pos - src.shift, same):
+                        push(*run)
+                    pos += same
+                    continue
                 block = tgt.window(pos)
                 found = src.match(block, pos)
                 if found is None:
@@ -361,29 +445,91 @@ def encode(
 
 
 class _SourceBlocks:
-    """The source's blocks by hash, for the target's windows to be found among."""
+    """The source's blocks: by hash, for the target's windows to be found among, and
+    where they lie, for a stretch of the target to be compared with."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, workers: int = 1) -> None:
         self.zero = bytes(BLOCK_SIZE)
         zero_hash = _hash(self.zero)
-        # Every block's hash by block number, for the same-offset check, and the first
-        # offset of each distinct hash, for a block that moved.
-        self.hashes = bytearray()
+        # Every block's hash by block number, for the same-offset check, the first
+        # offset of each distinct hash, for a block that moved, and which blocks are
+        # zeros.
+        self.hashes, self.size, self.digest = _index(path, workers)
         self.first: dict = {}
-        sha = hashlib.sha256()
-        offset = 0
-        for block in _blocks(path, BLOCK_SIZE):
-            sha.update(block)
-            h = _hash(block)
-            self.hashes += h
-            if h != zero_hash and h not in self.first:
-                self.first[h] = offset
-            offset += len(block)
-        self.size = offset
-        self.digest = sha.hexdigest()
+        self.zeros = bytearray(len(self.hashes) // _HASH_SIZE)
+        first = self.first.setdefault
+        for n in range(len(self.zeros)):
+            h = self.hashes[n * _HASH_SIZE : (n + 1) * _HASH_SIZE]
+            if h == zero_hash:
+                self.zeros[n] = 1
+            else:
+                first(h, n * BLOCK_SIZE)
         # Target offset minus source offset on the grid the target is read on: 0 until
         # a source block is found off the grid, then that block's.
         self.shift = 0
+        # How many blocks `same` compares at once: one where the target is not the
+        # source, twice as many each time all of them are.
+        self._stretch = 1
+        self._fd = os.open(path, os.O_RDONLY)
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+    def same(self, tgt: _ReadAhead, at: int) -> int:
+        """How many bytes of the target from `at` on, of those held, are the source's
+        at the same place on the grid: whole blocks, up to the first that is not.
+
+        The bytes themselves are compared, many blocks at once: where the target is
+        its source, which is most of an image, no block of it is hashed. What `match`
+        says of each of these blocks is what `runs` says of them all.
+        """
+        s = at - self.shift
+        if s < 0 or s % BLOCK_SIZE:
+            return 0
+        blocks = min(
+            self._stretch,
+            (tgt.end - at) // BLOCK_SIZE,
+            (self.size - s) // BLOCK_SIZE,
+        )
+        if blocks < 1:
+            return 0
+        theirs = os.pread(self._fd, blocks * BLOCK_SIZE, s)
+        if len(theirs) != blocks * BLOCK_SIZE:
+            return 0
+        i = at - tgt.base
+        if tgt.buf.startswith(theirs, i):
+            self._stretch = min(2 * self._stretch, _SAME_BLOCKS)
+            return len(theirs)
+        # The first `low` blocks are the same, the first `high` are not all.
+        low, high = 0, blocks
+        while high - low > 1:
+            mid = (low + high) // 2
+            if tgt.buf.startswith(
+                theirs[low * BLOCK_SIZE : mid * BLOCK_SIZE], i + low * BLOCK_SIZE
+            ):
+                low = mid
+            else:
+                high = mid
+        self._stretch = 1
+        return low * BLOCK_SIZE
+
+    def runs(self, offset: int, length: int) -> Iterator[Tuple[str, int, int]]:
+        """The source's whole blocks from `offset` on, `length` bytes of them, as runs
+        of a target that is the same there: zeros for its zero blocks, copies for the
+        others."""
+        n, end = offset // BLOCK_SIZE, (offset + length) // BLOCK_SIZE
+        while n < end:
+            zero = self.zeros.find(1, n, end)
+            if zero < 0:
+                zero = end
+            if zero > n:
+                yield COPY, (zero - n) * BLOCK_SIZE, n * BLOCK_SIZE
+            if zero == end:
+                return
+            n = self.zeros.find(0, zero, end)
+            if n < 0:
+                n = end
+            yield ZERO, (n - zero) * BLOCK_SIZE, 0
 
     def match(self, block: bytes, at: int) -> Optional[Tuple[str, int]]:
         """What the target's window at `at`, on the grid, is: zeros, or a copy from the
