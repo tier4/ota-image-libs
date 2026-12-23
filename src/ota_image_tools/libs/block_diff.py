@@ -399,7 +399,7 @@ class _FileSha256:
                     sha.update(chunk)
                     size += len(chunk)
             if size != self._size:
-                raise RuntimeError(f"{self._path} changed while it was read")
+                raise OSError(f"{self._path} changed while it was read")
             self._digest = sha.hexdigest()
         except BaseException as error:
             self._error = error

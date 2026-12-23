@@ -676,7 +676,8 @@ def test_a_source_that_cannot_be_hashed_fails_the_encoding(tmp_path, monkeypatch
 
 def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch):
     """The blocks looked up and the bytes hashed are read apart: a digest of more, or
-    of fewer, than the blocks is not the digest of what the delta was encoded from."""
+    of fewer, than the blocks is not the digest of what the delta was encoded from.
+    It is refused as a file that cannot be read is, which a caller already handles."""
     monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
     monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
     source = tmp_path / "source.img"
@@ -690,7 +691,7 @@ def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch
             grown.append(chunk)
 
     _hashing(monkeypatch, before)
-    with pytest.raises(RuntimeError, match="changed while it was read"):
+    with pytest.raises(OSError, match="changed while it was read"):
         encode(source, _Pipe(_image(1, 9, 3)), io.BytesIO(), workers=3)
     assert grown
 
