@@ -475,7 +475,8 @@ def encode(
 
     The sha256 of the target, and of a source hashed by processes, are each taken by
     a thread of its own: the target is encoded while they are, and the source's is
-    waited for at the end.
+    waited for before the delta is written. An encoding that fails for it, as for a
+    source that changed while it was hashed, leaves nothing in `out`.
     """
     with contextlib.ExitStack() as stack:
         if isinstance(target, (str, os.PathLike)):
@@ -527,11 +528,12 @@ def encode(
 
         result = Ops(BLOCK_SIZE, tgt.end, src.size, ops)
         ops_json = result.to_json()
+        # Waited for here, where a large source is still being hashed, and before
+        # the first byte is written: a source found changed leaves no delta in `out`.
+        source_digest = src.sha.hexdigest()
         with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
             tar.addfile(_member(OPS_MEMBER, len(ops_json)), io.BytesIO(ops_json))
             tar.addfile(_member(LITERALS_MEMBER, literal_compressed), literals)
-        # Waited for here, where a large source is still being hashed.
-        source_digest = src.sha.hexdigest()
 
     return Stats(
         target_size=tgt.end,

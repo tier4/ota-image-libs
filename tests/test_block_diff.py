@@ -696,6 +696,30 @@ def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch
     assert grown
 
 
+def test_a_source_found_changed_leaves_no_delta_behind(tmp_path, monkeypatch):
+    """The source's sha256 is waited for before the first byte of the delta is
+    written: a caller that goes on after the failure finds nothing in `out` that it
+    could take for a delta."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+    grown = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == _block(1) and not grown:
+            with open(source, "ab") as f:
+                f.write(_block(99))
+            grown.append(chunk)
+
+    _hashing(monkeypatch, before)
+    out = io.BytesIO()
+    with pytest.raises(OSError, match="changed while it was read"):
+        encode(source, _Pipe(_image(1, 9, 3)), out, workers=3)
+    assert grown
+    assert out.getvalue() == b""
+
+
 def test_an_encoding_that_fails_does_not_wait_for_the_sources_sha256(
     tmp_path, monkeypatch
 ):
