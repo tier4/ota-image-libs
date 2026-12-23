@@ -278,11 +278,11 @@ def _prefixes(chunk: bytes) -> bytes:
     )
 
 
-def _range_hashes(path: str, start: int, end: int) -> Tuple[bytes, bytes]:
+def _range_index(path: str, start: int, end: int) -> Tuple[bytes, bytes]:
     """`_hashes` and `_prefixes` of the file's bytes from `start`, a block boundary,
     to `end`."""
     parts = []
-    firsts = []
+    prefix_parts = []
     with open(path, "rb") as f:
         f.seek(start)
         while start < end:
@@ -290,9 +290,9 @@ def _range_hashes(path: str, start: int, end: int) -> Tuple[bytes, bytes]:
             if not chunk:
                 break
             parts.append(_hashes(chunk))
-            firsts.append(_prefixes(chunk))
+            prefix_parts.append(_prefixes(chunk))
             start += len(chunk)
-    return b"".join(parts), b"".join(firsts)
+    return b"".join(parts), b"".join(prefix_parts)
 
 
 def _index(
@@ -315,17 +315,17 @@ def _index(
             sha = _Sha256()
             try:
                 parts = []
-                firsts = []
+                prefix_parts = []
                 size = 0
                 while chunk := f.read(_READ_SIZE):
                     sha.update(chunk)
                     parts.append(_hashes(chunk))
-                    firsts.append(_prefixes(chunk))
+                    prefix_parts.append(_prefixes(chunk))
                     size += len(chunk)
             except BaseException:
                 sha.abandon()
                 raise
-            return b"".join(parts), b"".join(firsts), size, sha
+            return b"".join(parts), b"".join(prefix_parts), size, sha
     # Imported here: only this index starts processes, and what applies a delta
     # imports the module too.
     import multiprocessing
@@ -339,14 +339,14 @@ def _index(
         ) as pool:
             ranges = [
                 pool.submit(
-                    _range_hashes, os.fspath(path), at, min(at + _INDEX_SPAN, end)
+                    _range_index, os.fspath(path), at, min(at + _INDEX_SPAN, end)
                 )
                 for at in spans
             ]
             try:
-                results = [r.result() for r in ranges]
-                hashes = b"".join([r[0] for r in results])
-                prefixes = b"".join([r[1] for r in results])
+                indexed = [r.result() for r in ranges]
+                hashes = b"".join([h for h, _ in indexed])
+                prefixes = b"".join([p for _, p in indexed])
             except BaseException:
                 for r in ranges:
                     r.cancel()
@@ -498,14 +498,16 @@ def encode(
     Every block of the target is looked up among the blocks of the source: at the same
     offset first, so that an unchanged region is one long copy, then anywhere. The same
     offset is looked at in the source itself, read again where it lies, many blocks at
-    once; only a block that is not there is hashed, to be found anywhere. A block
-    found nowhere starts a literal stretch, which runs block by block on the target's
-    grid until the target meets the source again: every run is then whole blocks, as
-    a consumer before ota-image-libs 0.11.0 requires. Partition images, which share
-    their source's grid, are encoded so.
+    once; only a block that is not there, and that begins as some block of the source
+    does, is hashed, to be found anywhere. A block found nowhere starts a literal
+    stretch, which runs block by block on the target's grid until the target meets the
+    source again: every run is then whole blocks, as a consumer before ota-image-libs
+    0.11.0 requires. Partition images, which share their source's grid, are encoded
+    so.
 
     With `resync`, a literal stretch is also searched in between, in steps of
-    `RESYNC_STEP` bytes, for a whole block of the source. One found off the grid moves
+    `RESYNC_STEP` bytes, for a whole block of the source: a window is hashed only if
+    it begins as some block of the source does. One found off the grid moves
     the grid there, so that a target holding the source at an offset that is not a
     multiple of the block size (a partition image inside an archive) is found block by
     block too. A block on the grid wins over one off it, and only a source block moves
@@ -615,6 +617,9 @@ class _SourceBlocks:
                 prefixes[i : i + _PREFIX_SIZE]
                 for i in range(0, len(prefixes), _PREFIX_SIZE)
             }
+            # The run of them is of no use from here on, and is let go before the
+            # rest is built.
+            del prefixes
             self.first: dict = {}
             self.zeros = bytearray(len(self.hashes) // _HASH_SIZE)
             first = self.first.setdefault
@@ -711,10 +716,16 @@ class _SourceBlocks:
         found = self.first.get(h)
         return None if found is None else (COPY, found)
 
-    def find(self, block: bytes) -> Optional[int]:
-        """Where in the source a whole block of the target off the grid is, if it is a
-        block of the source other than zeros."""
-        return self.first.get(_hash(block))
+    def find(self, tgt: _ReadAhead, at: int) -> Optional[int]:
+        """Where in the source the target's whole block at `at`, off the grid, is, if
+        it is a block of the source other than zeros.
+
+        Most windows of a literal stretch begin as no block of the source does: such
+        a window is none of them, and is neither cut out of the target nor hashed.
+        """
+        if tgt.window(at, _PREFIX_SIZE) not in self.prefixes:
+            return None
+        return self.first.get(_hash(tgt.window(at)))
 
 
 class _ReadAhead:
@@ -782,11 +793,7 @@ def _literal_stretch(
             for q in range(
                 at + RESYNC_STEP, min(nxt, end - BLOCK_SIZE + 1), RESYNC_STEP
             ):
-                # Most windows of a literal stretch begin as no block of the
-                # source does: those are passed without being cut out and hashed.
-                if tgt.window(q, _PREFIX_SIZE) not in src.prefixes:
-                    continue
-                found = src.find(tgt.window(q))
+                found = src.find(tgt, q)
                 if found is None:
                     continue
                 if nxt < end and src.match(tgt.window(nxt), nxt) is not None:
