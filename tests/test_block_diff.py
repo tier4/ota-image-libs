@@ -138,6 +138,48 @@ def test_a_block_that_moved_is_found_where_it_went(tmp_path):
     assert stats.literal == 0
 
 
+def _alike(seed: int, other: int) -> bytes:
+    """A block that begins as `_block(seed)` does and goes on as `_block(other)`."""
+    return _block(seed)[:64] + _block(other)[64:]
+
+
+def test_blocks_that_begin_alike_are_told_apart(tmp_path):
+    """How a block begins only tells that it is no block of the source: one that
+    begins as a block of the source does is hashed whole, and is found or not by
+    that."""
+    source = _image(1, 2) + _alike(1, 3)
+    target = _alike(1, 3) + _alike(1, 4) + _alike(2, 5) + _image(1)
+    delta, stats = _encode(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [COPY, BS, 2 * BS],
+        [LITERAL, 2 * BS],
+        [COPY, BS, 0],
+    ]
+    assert (stats.copied, stats.literal) == (2 * BS, 2 * BS)
+
+
+def test_a_window_that_begins_as_no_block_of_the_source_is_not_hashed(
+    tmp_path, monkeypatch
+):
+    """Where the grid is sought, eight windows of every literal block are looked
+    at. One that begins as no block of the source does cannot be one, and is
+    passed without its hash: a long stretch of literals costs no hash a window,
+    nor one a block."""
+    hashed = []
+    hash_of = block_diff._hash
+
+    def counting(block: bytes) -> bytes:
+        hashed.append(len(block))
+        return hash_of(block)
+
+    monkeypatch.setattr(block_diff, "_hash", counting)
+    source = _image(*range(1, 33))
+    target = _image(*range(101, 133))
+    delta, stats = _encode(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [[LITERAL, 32 * BS]]
+    assert len(hashed) < len(target) // BS
+
+
 def test_zero_blocks_travel_as_nothing(tmp_path):
     source = _image(1, 2)
     target = _image(1, 0, 0, 2, 0)
