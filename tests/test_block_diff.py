@@ -29,6 +29,8 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Callable
@@ -544,8 +546,8 @@ def test_the_module_is_imported_without_what_starts_processes():
 
 
 def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:
-    """Has every sha256 the encoder takes call `before` with a chunk before it is
-    hashed: to change what is read while it is read."""
+    """Has every sha256 the encoder takes call `before` with a chunk, in the thread
+    that hashes it, before it is hashed: to hold a hash, to slow it or to fail it."""
 
     class Sha256:
         def __init__(self) -> None:
@@ -565,10 +567,116 @@ def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:
     )
 
 
+def test_the_target_is_read_on_while_it_is_hashed(tmp_path, monkeypatch):
+    """The target's sha256 is a thread's work beside the encoding: the encoder does
+    not wait for a chunk's hash before it reads the next."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source, target = _image(1, 2, 3), _image(4, 5, 6, 7, 8, 9)
+    read_on = threading.Event()
+    in_time = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == target[:BS]:
+            in_time.append(read_on.wait(10))
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell() == 2 * BS:
+                read_on.set()
+            return super().read(size)
+
+    _hashing(monkeypatch, before)
+    (tmp_path / "source.img").write_bytes(source)
+    stats = encode(tmp_path / "source.img", Target(target), io.BytesIO())
+    assert in_time == [True], "the third chunk was not read while the first was hashed"
+    assert stats.target_digest == _sha(target)
+
+
+def test_few_chunks_of_the_target_wait_for_its_hash(tmp_path, monkeypatch):
+    """A hash slower than the reading holds the reading back: memory holds a few
+    chunks more for it, whatever the target's size."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source, target = _image(1, 2, 3), _image(*range(10, 74))
+    chunks = {target[at : at + BS] for at in range(0, len(target), BS)}
+    hashed = []
+    waiting = []
+
+    def before(chunk: bytes) -> None:
+        if chunk in chunks:
+            time.sleep(0.002)
+            hashed.append(chunk)
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            waiting.append(self.tell() // BS - len(hashed))
+            return super().read(size)
+
+    _hashing(monkeypatch, before)
+    (tmp_path / "source.img").write_bytes(source)
+    stats = encode(tmp_path / "source.img", Target(target), io.BytesIO())
+    # One with the hash, and those that wait for it.
+    assert max(waiting) <= block_diff._HASH_AHEAD + 1
+    assert stats.target_digest == _sha(target)
+
+
+def test_the_digests_are_of_every_chunk_however_slow_the_hash(tmp_path, monkeypatch):
+    """The encoder is done with a chunk long before a slow hash is: the digests it
+    reports are waited for."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    _hashing(monkeypatch, lambda chunk: time.sleep(0.05))
+    source, target = _image(1, 2, 3), _image(1, 9, 3)
+    _, stats = _encode(tmp_path, source, target)
+    assert (stats.source_digest, stats.target_digest) == (_sha(source), _sha(target))
+
+
+def test_the_target_is_read_while_a_large_source_is_still_hashed(tmp_path, monkeypatch):
+    """With processes for the blocks, the source's sha256 is what takes longest of the
+    index: the encoder goes on to the target without it, and waits for it at the end."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source = _image(*range(1, 12))
+    target = source[: 9 * BS] + _block(77) + source[10 * BS :]
+    read = threading.Event()
+    in_time = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == source:
+            in_time.append(read.wait(10))
+            # The encoder is done with so small a target before this ends.
+            time.sleep(0.2)
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            data = super().read(size)
+            if not data:
+                read.set()
+            return data
+
+    _hashing(monkeypatch, before)
+    (tmp_path / "source.img").write_bytes(source)
+    stats = encode(tmp_path / "source.img", Target(target), io.BytesIO(), workers=3)
+    assert in_time == [True], "the target was not read before the source was hashed"
+    assert (stats.source_digest, stats.source_size) == (_sha(source), len(source))
+    assert stats.target_digest == _sha(target)
+
+
+def test_a_source_that_cannot_be_hashed_fails_the_encoding(tmp_path, monkeypatch):
+    """What keeps the thread from the source's sha256 is raised where the digest is
+    waited for: no delta names a source by a digest that was not taken."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source = _image(*range(1, 12))
+
+    def before(chunk: bytes) -> None:
+        if chunk == source:
+            raise OSError("the source could not be read")
+
+    _hashing(monkeypatch, before)
+    with pytest.raises(OSError, match="could not be read"):
+        _encode(tmp_path, source, _image(1, 9, 3), workers=3)
+
+
 def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch):
     """The blocks looked up and the bytes hashed are read apart: a digest of more, or
-    of fewer, than the blocks is not the digest of what the delta was encoded from.
-    It is refused as a file that cannot be read is, which a caller already handles."""
+    of fewer, than the blocks is not the digest of what the delta was encoded from."""
     monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
     monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
     source = tmp_path / "source.img"
@@ -582,9 +690,64 @@ def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch
             grown.append(chunk)
 
     _hashing(monkeypatch, before)
-    with pytest.raises(OSError, match="changed while it was read"):
+    with pytest.raises(RuntimeError, match="changed while it was read"):
         encode(source, _Pipe(_image(1, 9, 3)), io.BytesIO(), workers=3)
     assert grown
+
+
+def test_an_encoding_that_fails_does_not_wait_for_the_sources_sha256(
+    tmp_path, monkeypatch
+):
+    """The thread stops where it has got to: a large source takes minutes to hash."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source = _image(*range(1, 65))
+    blocks = {source[at : at + BS] for at in range(0, len(source), BS)}
+    failing = threading.Event()
+    hashed = []
+
+    def before(chunk: bytes) -> None:
+        if chunk in blocks:
+            if hashed:
+                time.sleep(0.01)
+            else:
+                failing.wait(10)
+            hashed.append(chunk)
+
+    class Broken(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            failing.set()
+            raise OSError("the target's stream broke")
+
+    _hashing(monkeypatch, before)
+    (tmp_path / "source.img").write_bytes(source)
+    with pytest.raises(OSError, match="broke"):
+        encode(tmp_path / "source.img", Broken(), io.BytesIO(), workers=3)
+    assert 0 < len(hashed) < len(blocks)
+
+
+def test_no_thread_outlives_the_encoding(tmp_path, monkeypatch):
+    """The threads that hash end with the encoding, whether it finishes or not."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+    before = threading.active_count()
+
+    class Broken(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell():
+                raise OSError("the target's stream broke")
+            return super().read(BS)
+
+    for workers in (1, 3):
+        encode(source, _Pipe(_image(1, 3)), io.BytesIO(), workers=workers)
+        assert threading.active_count() == before
+        with pytest.raises(ValueError, match="empty"):
+            encode(source, _Pipe(b""), io.BytesIO(), workers=workers)
+        assert threading.active_count() == before
+        with pytest.raises(OSError, match="broke"):
+            encode(source, Broken(_image(1, 3, 5)), io.BytesIO(), workers=workers)
+        assert threading.active_count() == before
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
