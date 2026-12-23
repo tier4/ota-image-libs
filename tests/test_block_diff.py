@@ -751,6 +751,21 @@ def test_an_encoding_that_fails_does_not_wait_for_the_sources_sha256(
     assert 0 < len(hashed) < len(blocks)
 
 
+def test_the_threads_that_hash_are_told_apart_by_name(tmp_path, monkeypatch):
+    """A dump of the threads of an encoding says which one is on the chunks of the
+    target and which one reads the source."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source, target = _image(*range(1, 12)), _image(1, 9, 3)
+    names = {}
+
+    def before(chunk: bytes) -> None:
+        names[chunk] = threading.current_thread().name
+
+    _hashing(monkeypatch, before)
+    _encode(tmp_path, source, target, workers=3)
+    assert len({names[source], names[target], threading.current_thread().name}) == 3
+
+
 def test_no_thread_outlives_the_encoding(tmp_path, monkeypatch):
     """The threads that hash end with the encoding, whether it finishes or not."""
     monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)

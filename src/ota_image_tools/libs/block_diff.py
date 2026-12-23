@@ -305,7 +305,7 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSh
                     parts.append(_hashes(chunk))
                     size += len(chunk)
             except BaseException:
-                sha.close()
+                sha.abandon()
                 raise
             return b"".join(parts), size, sha
     # Imported here: only this index starts processes, and what applies a delta
@@ -334,7 +334,7 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSh
         if len(hashes) != -(-end // BLOCK_SIZE) * _HASH_SIZE:
             raise OSError(f"{path} changed while it was read")
     except BaseException:
-        whole.close()
+        whole.abandon()
         raise
     return hashes, end, whole
 
@@ -344,13 +344,17 @@ class _Sha256:
     of its own: what gives the chunks goes on with them meanwhile, and no more than
     `_HASH_AHEAD` of them wait for the hash.
 
-    `hexdigest` is of all that was given. It ends the thread, as `close` does.
+    `hexdigest` is of all that was given: it waits for the thread to have hashed
+    it, as `close` does. `abandon` gives the digest up: it ends the thread for an
+    encoding that will not ask for it.
     """
 
     def __init__(self) -> None:
         self._sha = hashlib.sha256()
         self._chunks: queue.Queue[Optional[bytes]] = queue.Queue(_HASH_AHEAD)
-        self._thread = threading.Thread(target=self._run, name="sha256", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="sha256-chunks", daemon=True
+        )
         self._thread.start()
 
     def _run(self) -> None:
@@ -363,6 +367,13 @@ class _Sha256:
         self._chunks.put(chunk)
 
     def close(self) -> None:
+        self._end()
+
+    def abandon(self) -> None:
+        # The few chunks that wait are hashed still: the thread ends after them.
+        self._end()
+
+    def _end(self) -> None:
         if self._thread.is_alive():
             self._chunks.put(None)
             self._thread.join()
@@ -377,8 +388,8 @@ class _FileSha256:
     the file from its start.
 
     `hexdigest` waits for the thread, and raises what kept it from the digest: a
-    file that could not be read, or was not of that size. `close` gives the digest
-    up, and ends the thread where it has got to.
+    file that could not be read, or was not of that size. `abandon` gives the
+    digest up, and ends the thread where it has got to.
     """
 
     def __init__(self, path: Path, size: int) -> None:
@@ -387,7 +398,9 @@ class _FileSha256:
         self._given_up = False
         self._digest = ""
         self._error: Optional[BaseException] = None
-        self._thread = threading.Thread(target=self._run, name="sha256", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="sha256-file", daemon=True
+        )
         self._thread.start()
 
     def _run(self) -> None:
@@ -404,7 +417,7 @@ class _FileSha256:
         except BaseException as error:
             self._error = error
 
-    def close(self) -> None:
+    def abandon(self) -> None:
         self._given_up = True
         self._thread.join()
 
@@ -488,7 +501,7 @@ def encode(
         src = _SourceBlocks(source, workers)
         stack.callback(src.close)
         tgt = _ReadAhead(target)
-        stack.callback(tgt.sha.close)
+        stack.callback(tgt.sha.abandon)
         if tgt.reach(BLOCK_SIZE, 0) == 0:
             raise ValueError("the target is empty")
 
@@ -577,11 +590,11 @@ class _SourceBlocks:
             self._stretch = 1
             self._fd = os.open(path, os.O_RDONLY)
         except BaseException:
-            self.sha.close()
+            self.sha.abandon()
             raise
 
     def close(self) -> None:
-        self.sha.close()
+        self.sha.abandon()
         os.close(self._fd)
 
     def same(self, tgt: _ReadAhead, at: int) -> int:
