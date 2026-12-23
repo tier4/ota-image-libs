@@ -779,6 +779,60 @@ def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch
     assert grown
 
 
+def test_a_source_that_shrinks_before_its_blocks_are_hashed_is_refused(
+    tmp_path, monkeypatch
+):
+    """The processes find fewer blocks than the size taken before them has: the
+    index is refused, before the target's first byte is asked for."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+
+    class Pool(concurrent.futures.ProcessPoolExecutor):
+        def __init__(self, max_workers, **kw):
+            os.truncate(source, 6 * BS)
+            super().__init__(max_workers, **kw)
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise AssertionError("the target was read")
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Pool)
+    out = io.BytesIO()
+    with pytest.raises(OSError, match="changed while it was read"):
+        encode(source, Target(_image(9, 2, 3)), out, workers=3)
+    assert out.getvalue() == b""
+
+
+def test_a_source_that_shrinks_while_it_is_hashed_is_refused(tmp_path, monkeypatch):
+    """The thread reads fewer bytes than the blocks were hashed of: the digest it
+    would give is of another source than the one the delta was encoded from."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+    indexed = threading.Event()
+    shrunk = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == _block(1):
+            # The blocks are all hashed by the time the target is first read.
+            shrunk.append(indexed.wait(10))
+            os.truncate(source, 6 * BS)
+
+    class Target(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            indexed.set()
+            return super().read(size)
+
+    _hashing(monkeypatch, before)
+    out = io.BytesIO()
+    with pytest.raises(OSError, match="changed while it was read"):
+        encode(source, Target(_image(9, 2, 3)), out, workers=3)
+    assert shrunk == [True], "the source did not shrink after its blocks were hashed"
+    assert out.getvalue() == b""
+
+
 def test_a_source_found_changed_leaves_no_delta_behind(tmp_path, monkeypatch):
     """The source's sha256 is waited for before the first byte of the delta is
     written: a caller that goes on after the failure finds nothing in `out` that it
