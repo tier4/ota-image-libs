@@ -351,9 +351,13 @@ def encode(
 ) -> Stats:
     """Write the delta that turns `source` into `target` onto `out`.
 
-    `source` is a file. `target` is a file, or a binary stream read once and in order
-    (a pipe will do): its size and digest are taken on the way, in `Stats`. Memory
-    holds the source's block hashes, the runs and a read buffer, never the target.
+    `source` is a regular file that can be sought, and that does not change while it
+    is encoded: it is read more than once (for its block hashes, for its digest, and
+    where the target is compared with it), and a change of its content that keeps its
+    size is not detected. `target` is a file, or a binary stream read once and in
+    order (a pipe will do): its size and digest are taken on the way, in `Stats`.
+    Memory holds the source's block hashes, the runs and a read buffer, never the
+    target.
 
     Every block of the target is looked up among the blocks of the source: at the same
     offset first, so that an unchanged region is one long copy, then anywhere. The same
