@@ -71,6 +71,9 @@ ZERO = "z"
 # tens of megabytes is mapped anew at every read, which costs more than the read does.
 _READ_SIZE = 4 * 1024 * 1024
 _HASH_SIZE = 16
+# How much of a block's beginning is kept beside its hash: enough that a window which
+# is no block of the source seldom begins as one, and is told so without being hashed.
+_PREFIX_SIZE = 16
 # What one process hashes of the source at a time: a source of fewer than two is
 # hashed where it is, since a process takes longer to start than that takes.
 _INDEX_SPAN = 256 * 1024 * 1024
@@ -267,9 +270,19 @@ def _hashes(chunk: bytes) -> bytes:
     )
 
 
-def _range_hashes(path: str, start: int, end: int) -> bytes:
-    """`_hashes` of the file's bytes from `start`, a block boundary, to `end`."""
+def _prefixes(chunk: bytes) -> bytes:
+    """The first bytes of each block of `chunk`, one after the other: of what is left
+    where it ends within a block, too, which may be fewer."""
+    return b"".join(
+        [chunk[i : i + _PREFIX_SIZE] for i in range(0, len(chunk), BLOCK_SIZE)]
+    )
+
+
+def _range_index(path: str, start: int, end: int) -> Tuple[bytes, bytes]:
+    """`_hashes` and `_prefixes` of the file's bytes from `start`, a block boundary,
+    to `end`."""
     parts = []
+    prefix_parts = []
     with open(path, "rb") as f:
         f.seek(start)
         while start < end:
@@ -277,13 +290,16 @@ def _range_hashes(path: str, start: int, end: int) -> bytes:
             if not chunk:
                 break
             parts.append(_hashes(chunk))
+            prefix_parts.append(_prefixes(chunk))
             start += len(chunk)
-    return b"".join(parts)
+    return b"".join(parts), b"".join(prefix_parts)
 
 
-def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSha256]]:
-    """The hash of every block of the file, its size, and its sha256 as a thread of
-    its own takes it.
+def _index(
+    path: Path, workers: int
+) -> Tuple[bytes, bytes, int, Union[_Sha256, _FileSha256]]:
+    """The hash of every block of the file and how each begins (`_prefixes`), its
+    size, and its sha256 as a thread of its own takes it.
 
     With `workers` above 1 the blocks are hashed by that many processes, each a part
     of the file: the hashes are the same ones, in the same order. The thread then
@@ -299,15 +315,17 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSh
             sha = _Sha256()
             try:
                 parts = []
+                prefix_parts = []
                 size = 0
                 while chunk := f.read(_READ_SIZE):
                     sha.update(chunk)
                     parts.append(_hashes(chunk))
+                    prefix_parts.append(_prefixes(chunk))
                     size += len(chunk)
             except BaseException:
                 sha.abandon()
                 raise
-            return b"".join(parts), size, sha
+            return b"".join(parts), b"".join(prefix_parts), size, sha
     # Imported here: only this index starts processes, and what applies a delta
     # imports the module too.
     import multiprocessing
@@ -321,12 +339,14 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSh
         ) as pool:
             ranges = [
                 pool.submit(
-                    _range_hashes, os.fspath(path), at, min(at + _INDEX_SPAN, end)
+                    _range_index, os.fspath(path), at, min(at + _INDEX_SPAN, end)
                 )
                 for at in spans
             ]
             try:
-                hashes = b"".join([r.result() for r in ranges])
+                indexed = [r.result() for r in ranges]
+                hashes = b"".join([h for h, _ in indexed])
+                prefixes = b"".join([p for _, p in indexed])
             except BaseException:
                 for r in ranges:
                     r.cancel()
@@ -336,7 +356,7 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSh
     except BaseException:
         whole.abandon()
         raise
-    return hashes, end, whole
+    return hashes, prefixes, end, whole
 
 
 class _Sha256:
@@ -472,20 +492,22 @@ def encode(
     where the target is compared with it), and a change of its content that keeps its
     size is not detected. `target` is a file, or a binary stream read once and in
     order (a pipe will do): its size and digest are taken on the way, in `Stats`.
-    Memory holds the source's block hashes, the runs and a read buffer, never the
-    target.
+    Memory holds the source's block hashes and how each block begins, the runs and a
+    read buffer, never the target.
 
     Every block of the target is looked up among the blocks of the source: at the same
     offset first, so that an unchanged region is one long copy, then anywhere. The same
     offset is looked at in the source itself, read again where it lies, many blocks at
-    once; only a block that is not there is hashed, to be found anywhere. A block
-    found nowhere starts a literal stretch, which runs block by block on the target's
-    grid until the target meets the source again: every run is then whole blocks, as
-    a consumer before ota-image-libs 0.11.0 requires. Partition images, which share
-    their source's grid, are encoded so.
+    once; only a block that is not there, and that begins as some block of the source
+    does, is hashed, to be found anywhere. A block found nowhere starts a literal
+    stretch, which runs block by block on the target's grid until the target meets the
+    source again: every run is then whole blocks, as a consumer before ota-image-libs
+    0.11.0 requires. Partition images, which share their source's grid, are encoded
+    so.
 
     With `resync`, a literal stretch is also searched in between, in steps of
-    `RESYNC_STEP` bytes, for a whole block of the source. One found off the grid moves
+    `RESYNC_STEP` bytes, for a whole block of the source: a window is hashed only if
+    it begins as some block of the source does. One found off the grid moves
     the grid there, so that a target holding the source at an offset that is not a
     multiple of the block size (a partition image inside an archive) is found block by
     block too. A block on the grid wins over one off it, and only a source block moves
@@ -585,8 +607,19 @@ class _SourceBlocks:
         # Every block's hash by block number, for the same-offset check, the first
         # offset of each distinct hash, for a block that moved, and which blocks are
         # zeros.
-        self.hashes, self.size, self.sha = _index(path, workers)
+        self.hashes, prefixes, self.size, self.sha = _index(path, workers)
         try:
+            # How every block begins: a window that begins as none of them is none
+            # of them, and is told so without being hashed. Most of a stretch of
+            # literals is told so, eight windows a block where the grid is sought.
+            # Only the last block's beginning may be shorter, and it comes last.
+            self.prefixes = {
+                prefixes[i : i + _PREFIX_SIZE]
+                for i in range(0, len(prefixes), _PREFIX_SIZE)
+            }
+            # The run of them is of no use from here on, and is let go before the
+            # rest is built.
+            del prefixes
             self.first: dict = {}
             self.zeros = bytearray(len(self.hashes) // _HASH_SIZE)
             first = self.first.setdefault
@@ -672,6 +705,8 @@ class _SourceBlocks:
         source, at the same place first; None if neither."""
         if block == self.zero[: len(block)]:
             return ZERO, 0
+        if block[:_PREFIX_SIZE] not in self.prefixes:
+            return None
         h = _hash(block)
         s = at - self.shift
         if s >= 0 and not s % BLOCK_SIZE:
@@ -681,10 +716,16 @@ class _SourceBlocks:
         found = self.first.get(h)
         return None if found is None else (COPY, found)
 
-    def find(self, block: bytes) -> Optional[int]:
-        """Where in the source a whole block of the target off the grid is, if it is a
-        block of the source other than zeros."""
-        return self.first.get(_hash(block))
+    def find(self, tgt: _ReadAhead, at: int) -> Optional[int]:
+        """Where in the source the target's whole block at `at`, off the grid, is, if
+        it is a block of the source other than zeros.
+
+        Most windows of a literal stretch begin as no block of the source does: such
+        a window is none of them, and is neither cut out of the target nor hashed.
+        """
+        if tgt.window(at, _PREFIX_SIZE) not in self.prefixes:
+            return None
+        return self.first.get(_hash(tgt.window(at)))
 
 
 class _ReadAhead:
@@ -752,7 +793,7 @@ def _literal_stretch(
             for q in range(
                 at + RESYNC_STEP, min(nxt, end - BLOCK_SIZE + 1), RESYNC_STEP
             ):
-                found = src.find(tgt.window(q))
+                found = src.find(tgt, q)
                 if found is None:
                     continue
                 if nxt < end and src.match(tgt.window(nxt), nxt) is not None:
