@@ -33,8 +33,10 @@ import hashlib
 import io
 import json
 import os
+import queue
 import tarfile
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -74,6 +76,8 @@ _HASH_SIZE = 16
 _INDEX_SPAN = 256 * 1024 * 1024
 # The most blocks of the target compared with the source's in one piece.
 _SAME_BLOCKS = 1024
+# How many chunks wait for a sha256 that a thread of its own takes of them.
+_HASH_AHEAD = 2
 
 # What one run may take in `ops.json` as the encoder writes it, `["c",<length>,<offset>],`
 # with both numbers at most 20 digits, and the object around the runs: the bound
@@ -277,32 +281,40 @@ def _range_hashes(path: str, start: int, end: int) -> bytes:
     return b"".join(parts)
 
 
-def _index(path: Path, workers: int) -> Tuple[bytes, int, str]:
-    """The hash of every block of the file, its size and its hex sha256.
+def _index(path: Path, workers: int) -> Tuple[bytes, int, Union[_Sha256, _FileSha256]]:
+    """The hash of every block of the file, its size, and its sha256 as a thread of
+    its own takes it.
 
     With `workers` above 1 the blocks are hashed by that many processes, each a part
-    of the file, while this one takes the sha256: the hashes are the same ones, in
-    the same order.
+    of the file: the hashes are the same ones, in the same order. The thread then
+    reads the file by itself, and the blocks are there before the sha256 is, which
+    takes the longest where the processor has no instructions for it.
     """
-    sha = hashlib.sha256()
-    size = 0
     with open(path, "rb") as f:
         end = f.seek(0, os.SEEK_END)
         f.seek(0)
         spans = range(0, end, _INDEX_SPAN)
         workers = min(workers, len(spans))
         if workers < 2:
-            parts = []
-            while chunk := f.read(_READ_SIZE):
-                sha.update(chunk)
-                parts.append(_hashes(chunk))
-                size += len(chunk)
-            return b"".join(parts), size, sha.hexdigest()
-        # Imported here: only this index starts processes, and what applies a delta
-        # imports the module too.
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
+            sha = _Sha256()
+            try:
+                parts = []
+                size = 0
+                while chunk := f.read(_READ_SIZE):
+                    sha.update(chunk)
+                    parts.append(_hashes(chunk))
+                    size += len(chunk)
+            except BaseException:
+                sha.abandon()
+                raise
+            return b"".join(parts), size, sha
+    # Imported here: only this index starts processes, and what applies a delta
+    # imports the module too.
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
 
+    whole = _FileSha256(path, end)
+    try:
         # Started anew, not forked: the caller may hold threads and locks.
         with ProcessPoolExecutor(
             workers, mp_context=multiprocessing.get_context("spawn")
@@ -314,17 +326,118 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, str]:
                 for at in spans
             ]
             try:
-                while chunk := f.read(_READ_SIZE):
-                    sha.update(chunk)
-                    size += len(chunk)
                 hashes = b"".join([r.result() for r in ranges])
             except BaseException:
                 for r in ranges:
                     r.cancel()
                 raise
-    if len(hashes) != -(-size // BLOCK_SIZE) * _HASH_SIZE:
-        raise OSError(f"{path} changed while it was read")
-    return hashes, size, sha.hexdigest()
+        if len(hashes) != -(-end // BLOCK_SIZE) * _HASH_SIZE:
+            raise OSError(f"{path} changed while it was read")
+    except BaseException:
+        whole.abandon()
+        raise
+    return hashes, end, whole
+
+
+class _Sha256:
+    """The sha256 of the chunks `update` is given, in their order, taken in a thread
+    of its own: what gives the chunks goes on with them meanwhile, and no more than
+    `_HASH_AHEAD` of them wait for the hash.
+
+    `hexdigest` is of all that was given: it waits for the thread to have hashed
+    it, as `close` does. What kept the thread from hashing a chunk is raised by
+    both, and by `update` from then on. `abandon` gives the digest up: it ends the
+    thread for an encoding that will not ask for it, and raises nothing.
+    """
+
+    def __init__(self) -> None:
+        self._sha = hashlib.sha256()
+        self._chunks: queue.Queue[Optional[bytes]] = queue.Queue(_HASH_AHEAD)
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._run, name="sha256-chunks", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        # Every chunk is taken, whether it is hashed or not: a thread that ended at
+        # the one it could not hash would leave `update` waiting for room for ever.
+        while (chunk := self._chunks.get()) is not None:
+            if self._error is None:
+                try:
+                    self._sha.update(chunk)
+                except BaseException as error:
+                    self._error = error
+
+    def update(self, chunk: bytes) -> None:
+        self._raise_error()
+        self._chunks.put(chunk)
+
+    def close(self) -> None:
+        self._end()
+        self._raise_error()
+
+    def abandon(self) -> None:
+        # The few chunks that wait are hashed still: the thread ends after them.
+        self._end()
+
+    def _end(self) -> None:
+        if self._thread.is_alive():
+            self._chunks.put(None)
+            self._thread.join()
+
+    def _raise_error(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def hexdigest(self) -> str:
+        self.close()
+        return self._sha.hexdigest()
+
+
+class _FileSha256:
+    """The sha256 of a file of `size` bytes, taken in a thread of its own that reads
+    the file from its start.
+
+    `hexdigest` waits for the thread, and raises what kept it from the digest: a
+    file that could not be read, or was not of that size. `abandon` gives the
+    digest up, and ends the thread where it has got to.
+    """
+
+    def __init__(self, path: Path, size: int) -> None:
+        self._path = path
+        self._size = size
+        self._given_up = False
+        self._digest = ""
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._run, name="sha256-file", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            sha = hashlib.sha256()
+            size = 0
+            with open(self._path, "rb") as f:
+                while not self._given_up and (chunk := f.read(_READ_SIZE)):
+                    sha.update(chunk)
+                    size += len(chunk)
+            if size != self._size:
+                raise OSError(f"{self._path} changed while it was read")
+            self._digest = sha.hexdigest()
+        except BaseException as error:
+            self._error = error
+
+    def abandon(self) -> None:
+        self._given_up = True
+        self._thread.join()
+
+    def hexdigest(self) -> str:
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._digest
 
 
 def compressor(level: int) -> zstandard.ZstdCompressor:
@@ -384,6 +497,11 @@ def encode(
     processes: the delta is the same, byte for byte. They are started with the spawn
     method, which imports the caller's main module again: it must be one that can be
     imported without running the program (`if __name__ == "__main__":`).
+
+    The sha256 of the target, and of a source hashed by processes, are each taken by
+    a thread of its own: the target is encoded while they are, and both are waited
+    for before the delta is written. An encoding that fails for one, as for a source
+    that changed while it was hashed, leaves nothing in `out`.
     """
     with contextlib.ExitStack() as stack:
         if isinstance(target, (str, os.PathLike)):
@@ -395,6 +513,7 @@ def encode(
         src = _SourceBlocks(source, workers)
         stack.callback(src.close)
         tgt = _ReadAhead(target)
+        stack.callback(tgt.sha.abandon)
         if tgt.reach(BLOCK_SIZE, 0) == 0:
             raise ValueError("the target is empty")
 
@@ -434,6 +553,11 @@ def encode(
 
         result = Ops(BLOCK_SIZE, tgt.end, src.size, ops)
         ops_json = result.to_json()
+        # Waited for here, where a large source is still being hashed, and before
+        # the first byte is written: a source found changed, or a chunk that could
+        # not be hashed, leaves no delta in `out`.
+        source_digest = src.sha.hexdigest()
+        target_digest = tgt.sha.hexdigest()
         with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
             tar.addfile(_member(OPS_MEMBER, len(ops_json)), io.BytesIO(ops_json))
             tar.addfile(_member(LITERALS_MEMBER, literal_compressed), literals)
@@ -441,8 +565,8 @@ def encode(
     return Stats(
         target_size=tgt.end,
         source_size=src.size,
-        target_digest=tgt.sha.hexdigest(),
-        source_digest=src.digest,
+        target_digest=target_digest,
+        source_digest=source_digest,
         copied=result.bytes_of(COPY),
         zero=result.bytes_of(ZERO),
         literal=result.bytes_of(LITERAL),
@@ -461,25 +585,30 @@ class _SourceBlocks:
         # Every block's hash by block number, for the same-offset check, the first
         # offset of each distinct hash, for a block that moved, and which blocks are
         # zeros.
-        self.hashes, self.size, self.digest = _index(path, workers)
-        self.first: dict = {}
-        self.zeros = bytearray(len(self.hashes) // _HASH_SIZE)
-        first = self.first.setdefault
-        for n in range(len(self.zeros)):
-            h = self.hashes[n * _HASH_SIZE : (n + 1) * _HASH_SIZE]
-            if h == zero_hash:
-                self.zeros[n] = 1
-            else:
-                first(h, n * BLOCK_SIZE)
-        # Target offset minus source offset on the grid the target is read on: 0 until
-        # a source block is found off the grid, then that block's.
-        self.shift = 0
-        # How many blocks `same` compares at once: one where the target is not the
-        # source, twice as many each time all of them are.
-        self._stretch = 1
-        self._fd = os.open(path, os.O_RDONLY)
+        self.hashes, self.size, self.sha = _index(path, workers)
+        try:
+            self.first: dict = {}
+            self.zeros = bytearray(len(self.hashes) // _HASH_SIZE)
+            first = self.first.setdefault
+            for n in range(len(self.zeros)):
+                h = self.hashes[n * _HASH_SIZE : (n + 1) * _HASH_SIZE]
+                if h == zero_hash:
+                    self.zeros[n] = 1
+                else:
+                    first(h, n * BLOCK_SIZE)
+            # Target offset minus source offset on the grid the target is read on: 0
+            # until a source block is found off the grid, then that block's.
+            self.shift = 0
+            # How many blocks `same` compares at once: one where the target is not
+            # the source, twice as many each time all of them are.
+            self._stretch = 1
+            self._fd = os.open(path, os.O_RDONLY)
+        except BaseException:
+            self.sha.abandon()
+            raise
 
     def close(self) -> None:
+        self.sha.abandon()
         os.close(self._fd)
 
     def same(self, tgt: _ReadAhead, at: int) -> int:
@@ -559,12 +688,13 @@ class _SourceBlocks:
 
 
 class _ReadAhead:
-    """The target, read once and in order, and hashed on the way: held in memory from
-    the earliest byte still to be written to the furthest window looked at."""
+    """The target, read once and in order, and hashed on the way by a thread of its
+    own: held in memory from the earliest byte still to be written to the furthest
+    window looked at."""
 
     def __init__(self, stream: BinaryIO) -> None:
         self._stream = stream
-        self.sha = hashlib.sha256()
+        self.sha = _Sha256()
         self.buf = b""
         self.base = 0  # the target offset of buf[0]
         self.end = 0  # the target offset the buffer reaches
