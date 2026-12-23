@@ -21,12 +21,17 @@ runs through the same applier a device uses, `zstd` and all.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
+import types
 from pathlib import Path
+from typing import Callable
 
 import pytest
 import zstandard
@@ -277,8 +282,8 @@ def test_the_target_is_first_read_once_the_source_is_indexed(tmp_path, monkeypat
     indexed = []
 
     class Indexed(block_diff._SourceBlocks):
-        def __init__(self, path: Path) -> None:
-            super().__init__(path)
+        def __init__(self, path: Path, workers: int) -> None:
+            super().__init__(path, workers)
             indexed.append(path)
 
     class Target(io.BytesIO):
@@ -458,6 +463,141 @@ def test_a_target_on_its_sources_grid_encodes_as_before(tmp_path):
         assert [op.to_json() for op in _ops_of(delta).ops] == _grid_runs(source, target)
         on_grid, _ = _encode(tmp_path, source, target, level=3, resync=False)
         assert delta == on_grid
+
+
+@pytest.mark.parametrize("at_once", [1, 5, 1024])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_long_stretch_of_the_source_is_the_runs_of_its_blocks(
+    tmp_path, monkeypatch, at_once, stream
+):
+    """Where the target is its source, the two are compared many blocks at once: the
+    runs are still the block-by-block ones, the source's zero blocks as zeros and a
+    changed block found wherever it lies among the blocks compared."""
+    monkeypatch.setattr(block_diff, "_SAME_BLOCKS", at_once)
+    seeds = list(range(1, 701))
+    for start, length in [(40, 1), (41, 3), (200, 64), (699, 1)]:
+        seeds[start : start + length] = [0] * length
+    source = _image(*seeds)
+    changed = dict.fromkeys([0, 1, 2, 4, 8, 16, 32, 150, 357, 600, 698], 1000)
+    changed.update({45: 0, 300: 0, 301: 0, 42: 2000, 210: 5, 230: 5})
+    target = _image(*(changed.get(n, seed) for n, seed in enumerate(seeds)))
+    target += _block(3000) * 2 + source[-BS:] + b"tail"
+    delta, stats = (_encode_stream if stream else _encode)(tmp_path, source, target)
+    assert [op.to_json() for op in _ops_of(delta).ops] == _grid_runs(source, target)
+    assert stats.target_digest == _sha(target)
+
+
+def test_a_large_source_is_hashed_by_several_processes_to_the_same_delta(
+    tmp_path, monkeypatch
+):
+    """`workers` changes how long the index takes, and nothing of the delta."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    started = []
+
+    class Pool(concurrent.futures.ProcessPoolExecutor):
+        def __init__(self, max_workers, **kw):
+            started.append(max_workers)
+            super().__init__(max_workers, **kw)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Pool)
+    source = _image(*range(1, 12), 0, 0, 5) + b"the source's partial block"
+    target = _junk(1536) + source[: 9 * BS] + _block(77) + source[10 * BS :]
+    alone, stats_alone = _encode(tmp_path, source, target, resync=True)
+    assert started == []
+    shared, stats = _encode(tmp_path, source, target, resync=True, workers=3)
+    assert started == [3]
+    assert shared == alone
+    assert stats == stats_alone
+    assert (stats.source_digest, stats.source_size) == (_sha(source), len(source))
+
+
+def test_a_small_source_is_hashed_without_another_process(tmp_path, monkeypatch):
+    """A process takes longer to start than a small source takes to hash."""
+
+    def no_pool(*args, **kw):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", no_pool)
+    delta, stats = _encode(tmp_path, _image(1, 2, 3), _image(1, 9, 3), workers=8)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [COPY, BS, 0],
+        [LITERAL, BS],
+        [COPY, BS, 2 * BS],
+    ]
+
+
+def test_the_module_is_imported_without_what_starts_processes():
+    """Only the encoder's index of a large source starts processes: what applies a
+    delta imports the module too, and does not load what they are started with."""
+    src = Path(block_diff.__file__).parents[2]
+    code = (
+        f"import sys; sys.path.insert(0, {str(src)!r}); "
+        "import ota_image_tools.libs.block_diff; "
+        "print(sorted(name for name in sys.modules "
+        "if name.split('.')[0] in ('concurrent', 'multiprocessing')))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
+def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:
+    """Has every sha256 the encoder takes call `before` with a chunk before it is
+    hashed: to change what is read while it is read."""
+
+    class Sha256:
+        def __init__(self) -> None:
+            self._sha = hashlib.sha256()
+
+        def update(self, data: bytes) -> None:
+            before(bytes(data))
+            self._sha.update(data)
+
+        def hexdigest(self) -> str:
+            return self._sha.hexdigest()
+
+    monkeypatch.setattr(
+        block_diff,
+        "hashlib",
+        types.SimpleNamespace(sha256=Sha256, blake2b=hashlib.blake2b),
+    )
+
+
+def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch):
+    """The blocks looked up and the bytes hashed are read apart: a digest of more, or
+    of fewer, than the blocks is not the digest of what the delta was encoded from.
+    It is refused as a file that cannot be read is, which a caller already handles."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+    grown = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == _block(1) and not grown:
+            with open(source, "ab") as f:
+                f.write(_block(99))
+            grown.append(chunk)
+
+    _hashing(monkeypatch, before)
+    with pytest.raises(OSError, match="changed while it was read"):
+        encode(source, _Pipe(_image(1, 9, 3)), io.BytesIO(), workers=3)
+    assert grown
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_the_source_is_not_left_open(tmp_path):
+    """The encoder reads the source where it lies while it encodes, and closes it
+    whether it finishes or not."""
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(1, 2))
+    before = len(os.listdir("/proc/self/fd"))
+    encode(source, _Pipe(_image(1, 3)), io.BytesIO())
+    with pytest.raises(ValueError, match="empty"):
+        encode(source, _Pipe(b""), io.BytesIO())
+    assert len(os.listdir("/proc/self/fd")) == before
 
 
 def test_a_long_literal_stretch_is_held_a_few_blocks_at_a_time(tmp_path, monkeypatch):
