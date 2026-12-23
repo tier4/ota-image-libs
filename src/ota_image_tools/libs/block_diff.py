@@ -320,7 +320,7 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, str]:
                     r.cancel()
                 raise
     if len(hashes) != -(-size // BLOCK_SIZE) * _HASH_SIZE:
-        raise RuntimeError(f"{path} changed while it was read")
+        raise OSError(f"{path} changed while it was read")
     return hashes, size, sha.hexdigest()
 
 

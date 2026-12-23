@@ -26,7 +26,9 @@ import io
 import json
 import os
 import tarfile
+import types
 from pathlib import Path
+from typing import Callable
 
 import pytest
 import zstandard
@@ -519,6 +521,50 @@ def test_a_small_source_is_hashed_without_another_process(tmp_path, monkeypatch)
         [LITERAL, BS],
         [COPY, BS, 2 * BS],
     ]
+
+
+def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:
+    """Has every sha256 the encoder takes call `before` with a chunk before it is
+    hashed: to change what is read while it is read."""
+
+    class Sha256:
+        def __init__(self) -> None:
+            self._sha = hashlib.sha256()
+
+        def update(self, data: bytes) -> None:
+            before(bytes(data))
+            self._sha.update(data)
+
+        def hexdigest(self) -> str:
+            return self._sha.hexdigest()
+
+    monkeypatch.setattr(
+        block_diff,
+        "hashlib",
+        types.SimpleNamespace(sha256=Sha256, blake2b=hashlib.blake2b),
+    )
+
+
+def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch):
+    """The blocks looked up and the bytes hashed are read apart: a digest of more, or
+    of fewer, than the blocks is not the digest of what the delta was encoded from.
+    It is refused as a file that cannot be read is, which a caller already handles."""
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source = tmp_path / "source.img"
+    source.write_bytes(_image(*range(1, 12)))
+    grown = []
+
+    def before(chunk: bytes) -> None:
+        if chunk == _block(1) and not grown:
+            with open(source, "ab") as f:
+                f.write(_block(99))
+            grown.append(chunk)
+
+    _hashing(monkeypatch, before)
+    with pytest.raises(OSError, match="changed while it was read"):
+        encode(source, _Pipe(_image(1, 9, 3)), io.BytesIO(), workers=3)
+    assert grown
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
