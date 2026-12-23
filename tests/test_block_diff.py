@@ -567,6 +567,25 @@ def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:
     )
 
 
+def _in_time(call: Callable[[], object], seconds: float = 10) -> None:
+    """Calls `call` in a thread of its own, and raises what it raises: a call that
+    is not done in `seconds` fails its test, and does not keep the others waiting."""
+    raised = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), f"not done in {seconds} seconds"
+    if raised:
+        raise raised[0]
+
+
 def test_the_target_is_read_on_while_it_is_hashed(tmp_path, monkeypatch):
     """The target's sha256 is a thread's work beside the encoding: the encoder does
     not wait for a chunk's hash before it reads the next."""
@@ -672,6 +691,70 @@ def test_a_source_that_cannot_be_hashed_fails_the_encoding(tmp_path, monkeypatch
     _hashing(monkeypatch, before)
     with pytest.raises(OSError, match="could not be read"):
         _encode(tmp_path, source, _image(1, 9, 3), workers=3)
+
+
+@pytest.mark.parametrize(
+    "failing", ["the source's first", "the target's first", "the target's last"]
+)
+def test_a_chunk_that_cannot_be_hashed_fails_the_encoding(
+    tmp_path, monkeypatch, failing
+):
+    """What keeps a thread from hashing a chunk is raised to the encoder, which is
+    not left waiting for room among the chunks that wait, and writes no delta:
+    wherever the chunk lies, the last one too, which no other is given after."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", BS)
+    source, target = _image(*range(1, 9)), _image(*range(11, 19))
+    chunk_of = {
+        "the source's first": source[:BS],
+        "the target's first": target[:BS],
+        "the target's last": target[-BS:],
+    }
+
+    def before(chunk: bytes) -> None:
+        if chunk == chunk_of[failing]:
+            raise TypeError("not what a hash takes")
+
+    _hashing(monkeypatch, before)
+    (tmp_path / "source.img").write_bytes(source)
+    out = io.BytesIO()
+    threads = threading.active_count()
+    with pytest.raises(TypeError, match="not what a hash takes"):
+        _in_time(lambda: encode(tmp_path / "source.img", io.BytesIO(target), out))
+    assert threading.active_count() == threads
+    assert out.getvalue() == b""
+
+
+def test_a_hash_that_failed_is_raised_by_all_that_ask_for_it(monkeypatch):
+    """`update`, `close` and `hexdigest` each raise what kept the thread from a
+    chunk; `abandon`, which gives the digest up, raises nothing."""
+
+    def before(chunk: bytes) -> None:
+        if chunk == b"bad":
+            raise TypeError("not what a hash takes")
+
+    _hashing(monkeypatch, before)
+    threads = threading.active_count()
+
+    def failed() -> block_diff._Sha256:
+        sha = block_diff._Sha256()
+        sha.update(b"bad")
+        return sha
+
+    def give_more(sha: block_diff._Sha256) -> None:
+        # More than can wait: the thread goes on taking them, and has failed by
+        # the time there is room for the last.
+        for _ in range(block_diff._HASH_AHEAD + 3):
+            sha.update(b"good")
+
+    sha = failed()
+    with pytest.raises(TypeError, match="not what a hash takes"):
+        _in_time(lambda: give_more(sha))
+    with pytest.raises(TypeError, match="not what a hash takes"):
+        _in_time(sha.close)
+    with pytest.raises(TypeError, match="not what a hash takes"):
+        _in_time(sha.hexdigest)
+    _in_time(failed().abandon)
+    assert threading.active_count() == threads
 
 
 def test_a_source_that_grows_while_it_is_hashed_is_refused(tmp_path, monkeypatch):

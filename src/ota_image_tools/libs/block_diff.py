@@ -345,29 +345,37 @@ class _Sha256:
     `_HASH_AHEAD` of them wait for the hash.
 
     `hexdigest` is of all that was given: it waits for the thread to have hashed
-    it, as `close` does. `abandon` gives the digest up: it ends the thread for an
-    encoding that will not ask for it.
+    it, as `close` does. What kept the thread from hashing a chunk is raised by
+    both, and by `update` from then on. `abandon` gives the digest up: it ends the
+    thread for an encoding that will not ask for it, and raises nothing.
     """
 
     def __init__(self) -> None:
         self._sha = hashlib.sha256()
         self._chunks: queue.Queue[Optional[bytes]] = queue.Queue(_HASH_AHEAD)
+        self._error: Optional[BaseException] = None
         self._thread = threading.Thread(
             target=self._run, name="sha256-chunks", daemon=True
         )
         self._thread.start()
 
     def _run(self) -> None:
-        # Of bytes, which cannot fail to hash: a thread that ended early would leave
-        # `update` waiting for it.
+        # Every chunk is taken, whether it is hashed or not: a thread that ended at
+        # the one it could not hash would leave `update` waiting for room for ever.
         while (chunk := self._chunks.get()) is not None:
-            self._sha.update(chunk)
+            if self._error is None:
+                try:
+                    self._sha.update(chunk)
+                except BaseException as error:
+                    self._error = error
 
     def update(self, chunk: bytes) -> None:
+        self._raise_error()
         self._chunks.put(chunk)
 
     def close(self) -> None:
         self._end()
+        self._raise_error()
 
     def abandon(self) -> None:
         # The few chunks that wait are hashed still: the thread ends after them.
@@ -377,6 +385,10 @@ class _Sha256:
         if self._thread.is_alive():
             self._chunks.put(None)
             self._thread.join()
+
+    def _raise_error(self) -> None:
+        if self._error is not None:
+            raise self._error
 
     def hexdigest(self) -> str:
         self.close()
@@ -487,9 +499,9 @@ def encode(
     imported without running the program (`if __name__ == "__main__":`).
 
     The sha256 of the target, and of a source hashed by processes, are each taken by
-    a thread of its own: the target is encoded while they are, and the source's is
-    waited for before the delta is written. An encoding that fails for it, as for a
-    source that changed while it was hashed, leaves nothing in `out`.
+    a thread of its own: the target is encoded while they are, and both are waited
+    for before the delta is written. An encoding that fails for one, as for a source
+    that changed while it was hashed, leaves nothing in `out`.
     """
     with contextlib.ExitStack() as stack:
         if isinstance(target, (str, os.PathLike)):
@@ -542,8 +554,10 @@ def encode(
         result = Ops(BLOCK_SIZE, tgt.end, src.size, ops)
         ops_json = result.to_json()
         # Waited for here, where a large source is still being hashed, and before
-        # the first byte is written: a source found changed leaves no delta in `out`.
+        # the first byte is written: a source found changed, or a chunk that could
+        # not be hashed, leaves no delta in `out`.
         source_digest = src.sha.hexdigest()
+        target_digest = tgt.sha.hexdigest()
         with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
             tar.addfile(_member(OPS_MEMBER, len(ops_json)), io.BytesIO(ops_json))
             tar.addfile(_member(LITERALS_MEMBER, literal_compressed), literals)
@@ -551,7 +565,7 @@ def encode(
     return Stats(
         target_size=tgt.end,
         source_size=src.size,
-        target_digest=tgt.sha.hexdigest(),
+        target_digest=target_digest,
         source_digest=source_digest,
         copied=result.bytes_of(COPY),
         zero=result.bytes_of(ZERO),
