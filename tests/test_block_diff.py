@@ -158,26 +158,63 @@ def test_blocks_that_begin_alike_are_told_apart(tmp_path):
     assert (stats.copied, stats.literal) == (2 * BS, 2 * BS)
 
 
+def _hashed_one_by_one(monkeypatch) -> list:
+    """The blocks hashed one by one from here on, which a target's windows are: the
+    blocks of a source are hashed many at a time."""
+    hashed: list = []
+    hash_of = block_diff._hash
+
+    def recording(block: bytes) -> bytes:
+        hashed.append(bytes(block))
+        return hash_of(block)
+
+    monkeypatch.setattr(block_diff, "_hash", recording)
+    return hashed
+
+
 def test_a_window_that_begins_as_no_block_of_the_source_is_not_hashed(
     tmp_path, monkeypatch
 ):
     """Where the grid is sought, eight windows of every literal block are looked
     at. One that begins as no block of the source does cannot be one, and is
-    passed without its hash: a long stretch of literals costs no hash a window,
-    nor one a block."""
-    hashed = []
-    hash_of = block_diff._hash
-
-    def counting(block: bytes) -> bytes:
-        hashed.append(len(block))
-        return hash_of(block)
-
-    monkeypatch.setattr(block_diff, "_hash", counting)
+    passed without its hash: a long stretch of literals costs no hash of the
+    target at all."""
+    hashed = _hashed_one_by_one(monkeypatch)
     source = _image(*range(1, 33))
     target = _image(*range(101, 133))
-    delta, stats = _encode(tmp_path, source, target, resync=True)
+    delta, _ = _encode(tmp_path, source, target, resync=True)
     assert [op.to_json() for op in _ops_of(delta).ops] == [[LITERAL, 32 * BS]]
-    assert len(hashed) < len(target) // BS
+    assert [block for block in hashed if block in target] == []
+
+
+def test_a_window_that_begins_as_a_block_of_the_source_is_hashed(tmp_path, monkeypatch):
+    """How it begins does not tell it from that block: its hash does, as before."""
+    hashed = _hashed_one_by_one(monkeypatch)
+    source = _image(*range(1, 33))
+    target = b"".join(_alike(n, 100 + n) for n in range(1, 33))
+    delta, _ = _encode(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [[LITERAL, 32 * BS]]
+    assert {target[i : i + BS] for i in range(0, len(target), BS)} <= set(hashed)
+
+
+def test_a_window_is_looked_up_by_how_it_begins_itself(tmp_path):
+    """The blocks of the tests around repeat every 32 bytes, so that all the windows
+    of one begin alike. Nothing repeats here: the source off the grid is found only
+    where each window is looked up by its own beginning."""
+    import random
+
+    rng = random.Random(512)
+    source = rng.randbytes(8 * BS)
+    target = (
+        rng.randbytes(1536) + source[: 3 * BS] + rng.randbytes(BS) + source[4 * BS :]
+    )
+    delta, _ = _encode(tmp_path, source, target, resync=True)
+    assert [op.to_json() for op in _ops_of(delta).ops] == [
+        [LITERAL, 1536],
+        [COPY, 3 * BS, 0],
+        [LITERAL, BS],
+        [COPY, 4 * BS, 4 * BS],
+    ]
 
 
 def test_zero_blocks_travel_as_nothing(tmp_path):
@@ -553,6 +590,37 @@ def test_a_large_source_is_hashed_by_several_processes_to_the_same_delta(
     assert shared == alone
     assert stats == stats_alone
     assert (stats.source_digest, stats.source_size) == (_sha(source), len(source))
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_block_of_any_read_and_span_of_the_source_is_found_where_it_moved(
+    tmp_path, monkeypatch, workers
+):
+    """The source is indexed in several reads, and by several processes in several
+    spans. A block is found away from its place only if how it begins was kept, so
+    every read's and every span's are, in the source's order: the partial last
+    block's is shorter than the others', and must come last."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", 2 * BS)
+    monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
+    source = _image(*range(1, 15)) + b"tail"
+    target = _image(*reversed(range(1, 15))) + b"tail"
+    delta, stats = _encode(tmp_path, source, target, workers=workers)
+    assert [op.to_json() for op in _ops_of(delta).ops] == _grid_runs(source, target)
+    assert stats.literal == 0
+
+
+def test_a_process_reads_its_span_of_the_source_in_several_reads(tmp_path, monkeypatch):
+    """What a process hands back for its span is every block's hash and beginning,
+    however many reads the span takes: here two blocks a read, from the second block
+    to the file's end, which lies within a block."""
+    monkeypatch.setattr(block_diff, "_READ_SIZE", 2 * BS)
+    data = _image(*range(1, 8)) + b"tail"
+    path = tmp_path / "source.img"
+    path.write_bytes(data)
+    assert block_diff._range_index(str(path), BS, len(data)) == (
+        block_diff._hashes(data[BS:]),
+        block_diff._prefixes(data[BS:]),
+    )
 
 
 def test_a_small_source_is_hashed_without_another_process(tmp_path, monkeypatch):
