@@ -21,10 +21,13 @@ runs through the same applier a device uses, `zstd` and all.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import types
 from pathlib import Path
@@ -491,12 +494,12 @@ def test_a_large_source_is_hashed_by_several_processes_to_the_same_delta(
     monkeypatch.setattr(block_diff, "_INDEX_SPAN", 4 * BS)
     started = []
 
-    class Pool(block_diff.ProcessPoolExecutor):
+    class Pool(concurrent.futures.ProcessPoolExecutor):
         def __init__(self, max_workers, **kw):
             started.append(max_workers)
             super().__init__(max_workers, **kw)
 
-    monkeypatch.setattr(block_diff, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Pool)
     source = _image(*range(1, 12), 0, 0, 5) + b"the source's partial block"
     target = _junk(1536) + source[: 9 * BS] + _block(77) + source[10 * BS :]
     alone, stats_alone = _encode(tmp_path, source, target, resync=True)
@@ -514,13 +517,30 @@ def test_a_small_source_is_hashed_without_another_process(tmp_path, monkeypatch)
     def no_pool(*args, **kw):
         raise AssertionError("a process was started")
 
-    monkeypatch.setattr(block_diff, "ProcessPoolExecutor", no_pool)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", no_pool)
     delta, stats = _encode(tmp_path, _image(1, 2, 3), _image(1, 9, 3), workers=8)
     assert [op.to_json() for op in _ops_of(delta).ops] == [
         [COPY, BS, 0],
         [LITERAL, BS],
         [COPY, BS, 2 * BS],
     ]
+
+
+def test_the_module_is_imported_without_what_starts_processes():
+    """Only the encoder's index of a large source starts processes: what applies a
+    delta imports the module too, and does not load what they are started with."""
+    src = Path(block_diff.__file__).parents[2]
+    code = (
+        f"import sys; sys.path.insert(0, {str(src)!r}); "
+        "import ota_image_tools.libs.block_diff; "
+        "print(sorted(name for name in sys.modules "
+        "if name.split('.')[0] in ('concurrent', 'multiprocessing')))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
 
 
 def _hashing(monkeypatch, before: Callable[[bytes], None]) -> None:

@@ -32,11 +32,9 @@ import contextlib
 import hashlib
 import io
 import json
-import multiprocessing
 import os
 import tarfile
 import tempfile
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -300,6 +298,11 @@ def _index(path: Path, workers: int) -> Tuple[bytes, int, str]:
                 parts.append(_hashes(chunk))
                 size += len(chunk)
             return b"".join(parts), size, sha.hexdigest()
+        # Imported here: only this index starts processes, and what applies a delta
+        # imports the module too.
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
         # Started anew, not forked: the caller may hold threads and locks.
         with ProcessPoolExecutor(
             workers, mp_context=multiprocessing.get_context("spawn")
